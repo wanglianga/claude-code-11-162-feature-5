@@ -7,15 +7,23 @@ from fastapi import APIRouter, Depends
 
 from ..db import get_db
 from ..deps import current_user
+from ..errors import PermissionError_
 from ..ledger import ACCOUNT_NAMES, account_balances, trial_balance
 from ..scope import visible_owner_ids
 
 router = APIRouter(prefix="/api/ledger", tags=["ledger"])
 
 
+def _not_assistant(user: sqlite3.Row) -> None:
+    # 部门助理只能在逐单授权范围内见裁剪材料，不开放公司台账/审计/余额
+    if user["role"] == "assistant":
+        raise PermissionError_("部门助理无权访问事实台账与审计日志")
+
+
 @router.get("/entries")
 def entries(limit: int = 500, user: sqlite3.Row = Depends(current_user),
             conn: sqlite3.Connection = Depends(get_db)):
+    _not_assistant(user)
     # 员工只看与本人相关的分录（按账户后缀 uid 或 ref 关联）；管理/财务/出纳看全部
     rows = conn.execute(
         "SELECT * FROM ledger_entries ORDER BY occurred_at DESC, id DESC LIMIT ?",
@@ -66,6 +74,7 @@ def _ref_owned(conn: sqlite3.Connection, row: sqlite3.Row, ids: set[int]) -> boo
 
 @router.get("/balances")
 def balances(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    _not_assistant(user)
     bals = account_balances(conn)
     items = []
     for acct, net in sorted(bals.items()):
@@ -83,6 +92,7 @@ def balances(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection
 @router.get("/audit")
 def audit_logs(limit: int = 200, user: sqlite3.Row = Depends(current_user),
                 conn: sqlite3.Connection = Depends(get_db)):
+    _not_assistant(user)
     if user["role"] == "employee":
         rows = conn.execute(
             "SELECT * FROM audit_logs WHERE actor_id=? ORDER BY id DESC LIMIT ?",

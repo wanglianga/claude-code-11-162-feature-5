@@ -1,4 +1,4 @@
-"""六大演示场景的一键动作（在种子基线上真实调用领域服务，返回逐步事实 transcript）。
+"""八大演示场景的一键动作（在种子基线上真实调用领域服务，返回逐步事实 transcript）。
 
 每个动作都实际执行业务规则（包括被拒绝的动作），不返回伪造结果。
 运行前可调用 /api/demo/reset 恢复基线。
@@ -317,6 +317,118 @@ def act_denial_chain(conn, actor) -> dict[str, Any]:
             "summary": "不删真实转账；开追偿调整、员工还款到账、闸门放行后才重新关单。"}
 
 
+# ---------------------------------------------------------------- 场景 8：受托申报（建议制）协作链
+
+def act_delegation_collaboration(conn, actor) -> dict[str, Any]:
+    from . import delegation as D
+    lin = _user(conn, "lin")
+    zhao = _user(conn, "zhao")
+    steps: list[dict[str, str]] = []
+    rb = conn.execute("SELECT * FROM reports WHERE code='RB-2026-1205-HZ'").fetchone()
+    dlg = conn.execute("SELECT * FROM delegations WHERE code='DLG-2026-1206-001'").fetchone()
+    r_jia = conn.execute("SELECT * FROM receipts WHERE receipt_no='HOTEL-HZ-FOLIO-701'").fetchone()
+    r_yi = conn.execute("SELECT * FROM receipts WHERE receipt_no='TRAIN-HZ-G2208'").fetchone()
+    line_jia = conn.execute(
+        "SELECT * FROM expense_lines WHERE report_id=? AND receipt_id=?", (rb["id"], r_jia["id"])
+    ).fetchone()
+
+    # 服务端裁剪事实（不下发私人金额/完整卡号）
+    cropped_line = D.crop_line(dlg, line_jia)
+    cropped_receipt = D.crop_receipt(conn, dlg, r_jia)
+    steps.append(_step(
+        "服务端裁剪，而非前端遮罩",
+        f"助理工作台拿到的票甲员工稿 private_cents={cropped_line.get('private_cents')}（隐藏标记 "
+        f"{cropped_line.get('_private_cents_hidden')}）；结构化票面中的完整卡号被裁剪为 "
+        f"{str(cropped_receipt.get('sample'))[:120]}…，其他单据内容不在响应里。", "success"))
+
+    if rb["status"] != "draft":
+        steps.append(_step("该单已正式提交",
+                           f"报销单 {rb['code']} 当前状态 {rb['status']}；可在「责任追查」查看完整建议/裁决/核实/声明留痕。"
+                           "重置演示数据后可重放本剧本。", "warn"))
+        return {"key": "delegation-collaboration", "title": "受托申报建议制协作", "ok": True,
+                "steps": steps, "summary": "本单已走完建议冲突→裁决→逐票核实→本人声明。"}
+
+    # 1) 员工并行改稿：依据新付款凭证把票甲 800 改 720（不等待助理）
+    svc.update_line(conn, lin, line_jia["id"], {
+        "receipt_id": r_jia["id"], "category": "住宿费", "description": "汉中住宿（新付款凭证核减）",
+        "payer_type": "self", "payer_name": "", "paid_cents": 72000, "business_cents": 72000,
+        "private_cents": 0, "service_start": "2026-12-03", "service_end": "2026-12-05",
+        "period_basis": "酒店复核房费720",
+        "payment_evidence": "新支付凭证 WX-20261206-NEW 扣款 720.00 元（卡号 ****9012）"})
+    conn.commit()
+    steps.append(_step("员工本人即时改 720（建议制并行，无需等待锁）",
+                       "林晓依据新付款凭证把票甲改为 720；助理仍在独立整理，双方并行表达各自核实结果。"))
+
+    # 2) 种子中助理第 4 分钟到达的 760 建议 → 与员工稿并列冲突
+    s760 = conn.execute(
+        "SELECT * FROM assistant_suggestions WHERE delegation_id=? AND receipt_id=? AND kind='line_draft' "
+        "ORDER BY id LIMIT 1", (dlg["id"], r_jia["id"])).fetchone()
+    import json as _json
+    base760 = _json.loads(s760["base_snapshot_json"] or "{}")
+    state = D.recompute_conflict(conn, s760)
+    steps.append(_step(
+        "助理 760 建议到达 → 与员工 720 并列冲突（不是最后保存者赢）",
+        f"建议携带原值快照（据以整理的员工稿原实付 {base760.get('paid_cents')} 分、公务 {base760.get('business_cents')} 分）；"
+        f"员工稿已变，冲突状态={state}。两个金额答案并列保留，等待员工本人裁决。",
+        "blocked" if state == "conflict" else "warn"))
+
+    # 3) 员工拒绝 760、答复缺材料问题
+    if s760["status"] == "pending":
+        D.decide_suggestion(conn, lin, s760["id"], "reject", "新付款凭证证实为720，拒绝助理760解释")
+    q = conn.execute(
+        "SELECT * FROM assistant_suggestions WHERE delegation_id=? AND kind='question' AND status='pending' LIMIT 1",
+        (dlg["id"],)).fetchone()
+    if q:
+        D.answer_question(conn, lin, q["id"], "迷你吧80已自行现金支付，与房费扣款分开")
+    conn.commit()
+    steps.append(_step("员工裁决：拒绝 760、答复缺材料问题",
+                       "拒绝与答复均记录真实操作者（林晓本人），助理建议作为受限记录保留。"))
+
+    # 4) 独立票乙：助理提建议，员工采纳自动建行（与票甲互不影响，不整包作废）
+    existing_yi = conn.execute(
+        "SELECT id FROM assistant_suggestions WHERE delegation_id=? AND receipt_id=? AND kind='line_draft' "
+        "AND status!='superseded'", (dlg["id"], r_yi["id"])).fetchone()
+    if existing_yi:
+        s_yi = conn.execute("SELECT * FROM assistant_suggestions WHERE id=?", (existing_yi["id"],)).fetchone()
+        no_conflict = D.recompute_conflict(conn, s_yi)
+        if s_yi["status"] == "pending":
+            D.decide_suggestion(conn, lin, s_yi["id"], "accept", "本人核实票乙无误后采纳")
+    else:
+        s_yi = D.create_suggestion(conn, zhao, dlg["id"], {
+            "receipt_id": r_yi["id"], "category": "交通费", "description": "西安北-汉中高铁往返",
+            "payer_type": "self", "payer_name": "", "paid_cents": 26000, "business_cents": 26000,
+            "private_cents": 0, "service_start": "2026-12-03", "service_end": "2026-12-05",
+            "period_basis": "12306 客票日期与行程一致", "payment_evidence": "12306 购票记录", "note": ""})
+        no_conflict = D.recompute_conflict(conn, s_yi)
+        D.decide_suggestion(conn, lin, s_yi["id"], "accept", "本人核实票乙无误后采纳")
+    conn.commit()
+    yi_line = conn.execute(
+        "SELECT * FROM expense_lines WHERE report_id=? AND receipt_id=?", (rb["id"], r_yi["id"])
+    ).fetchone()
+    steps.append(_step(
+        f"票乙并行处理：助理建议无冲突（{no_conflict}），员工采纳后建行，实际操作者标注助理代填",
+        f"新费用行 last_edited_by_name={yi_line['last_edited_by_name']}，source={yi_line['last_edit_source']}；"
+        "票甲的冲突不影响票乙采用。", "success"))
+
+    # 5) 逐票核实（含助理代填行，无冲突也必须本人核实）
+    for l in conn.execute("SELECT * FROM expense_lines WHERE report_id=? ORDER BY seq", (rb["id"],)).fetchall():
+        D.verify_line(conn, lin, rb["id"], l["id"], "本人逐票核实票/金额/用途/付款依据")
+    conn.commit()
+    steps.append(_step("员工逐票核实两行",
+                       "助理代填的票乙即使无技术冲突也必须本人核实；核实绑定票/金额/用途/付款依据指纹。"))
+
+    # 6) 正式提交：本人真实性声明，助理不能代作
+    submitted = svc.submit_report(conn, lin, rb["id"])
+    conn.commit()
+    steps.append(_step(
+        "正式申报：本人真实性声明 + 原审核不省略",
+        f"报销单状态={submitted['status']}；truth_declarations 落库员工本人声明，受托授权闭环 closed；"
+        "随后仍由财务逐行核定、经理审批与借款结算流程不因代填而省略。", "success"))
+    return {"key": "delegation-collaboration", "title": "受托申报：800/760/720 建议冲突与本人核实",
+            "ok": True, "steps": steps,
+            "summary": "服务端裁剪 + 建议制并列冲突 + 员工裁决 + 逐票核实 + 本人声明；不存在最后保存者赢。"}
+
+
 ACTIONS = {
     "private-stay": act_private_stay,
     "duplicate-receipt": act_duplicate_receipt,
@@ -325,6 +437,7 @@ ACTIONS = {
     "self-approve": act_self_approve,
     "receipt-lost": act_receipt_lost,
     "denial-chain": act_denial_chain,
+    "delegation-collaboration": act_delegation_collaboration,
 }
 
 SCENARIO_CATALOG = [
@@ -335,4 +448,5 @@ SCENARIO_CATALOG = [
     {"key": "receipt-lost", "title": "还款回执丢失", "desc": "何静应还差额140元的还款回执渠道查无流水，状态未知；未到账不计清偿，出纳对原单再次查询后到账。", "icon": "🧾"},
     {"key": "denial-chain", "title": "已付费用被后证据否认", "desc": "郑凯已关单的铜川住宿500元被协查证据否认：开追偿调整、关单闸门拦截、员工还款到账后重新关单，原转账不删。", "icon": "⚖️"},
     {"key": "file-rename", "title": "改名不生成新票", "desc": "同一文件内容改名后重新登记，内容哈希命中去重，仍是同一张票据。", "icon": "📄"},
+    {"key": "delegation-collaboration", "title": "受托申报：800/760/720 建议冲突", "desc": "助理赵敏受托整理林晓汉中草稿：服务端裁剪私人金额与卡号；助理建议760，员工持新凭证改720并列冲突，员工拒绝760、逐票核实后本人声明提交。", "icon": "🤝"},
 ]

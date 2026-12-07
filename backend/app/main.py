@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from .db import BASE_DIR, connect, init_db
 from .errors import ApiError
 from .seed import seed_if_empty
-from .routers import auth, meta, trips, receipts, reports, loans, finance, cashier, admin, ledger
+from .routers import auth, meta, trips, receipts, reports, loans, finance, cashier, admin, ledger, delegation_router
 
 
 @asynccontextmanager
@@ -89,6 +89,7 @@ app.include_router(finance.router)
 app.include_router(cashier.router)
 app.include_router(admin.router)
 app.include_router(ledger.router)
+app.include_router(delegation_router.router)
 
 
 # ---- 前端静态产物（Docker/单进程模式；本地开发用 Vite 代理）----

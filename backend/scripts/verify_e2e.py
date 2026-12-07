@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """端到端验证：对全新临时 SQLite 库启动 FastAPI（TestClient + 真实种子），
-按题目约束逐条断言业务不变量与六大场景。运行：
+按题目约束逐条断言业务不变量与八大场景（含受托申报）。运行：
     cd backend && .venv/bin/python scripts/verify_e2e.py
 """
 from __future__ import annotations
@@ -54,7 +54,7 @@ with client:
         "admin": ("admin", "秦观澜"), "zhou": ("manager", "周建国"), "li": ("manager", "李海涛"),
         "chen": ("finance", "陈静"), "wang": ("cashier", "王秀兰"), "lin": ("employee", "林晓"),
         "sun": ("employee", "孙鹏"), "he": ("employee", "何静"), "zheng": ("employee", "郑凯"),
-        "wu": ("employee", "吴迪"),
+        "wu": ("employee", "吴迪"), "zhao": ("assistant", "赵敏"), "qian": ("assistant", "钱亚男"),
     }
     token: dict[str, str] = {}
     for username, (role, name) in accounts.items():
@@ -77,7 +77,7 @@ with client:
         return client.request(method, path, headers=H(user), **kw)
 
     r = client.get("/api/meta/accounts")
-    check("账号指南含 10 个虚构人员", len(r.json()["accounts"]) == 10, r.text[:200])
+    check("账号指南含 12 个虚构人员（含 2 名部门助理）", len(r.json()["accounts"]) == 12, r.text[:200])
     r = client.get("/api/meta/policy")
     check("政策文档声明净额协议", r.json()["company"]["settlement_protocol"] == "net_offset"
           and len(r.json()["articles"]) >= 10)
@@ -300,8 +300,20 @@ with client:
         "receipt_id": rc_t["id"], "category": "其他", "paid_cents": 10000,
         "business_cents": 9000, "private_cents": 0})
     check("公务+私人≠实付 → 400", r.status_code == 400, r.text[:150])
+    # 受托规则：未逐票核实不能正式提交
+    r = api("POST", f"/api/reports/{rb_e2e['id']}/submit", "lin")
+    check("未逐票核实就提交 → 409 lines_not_verified",
+          r.status_code == 409 and r.json()["error"]["code"] == "lines_not_verified", r.text[:200])
+    rep_before = api("GET", f"/api/reports/{rb_e2e['id']}", "lin").json()["report"]
+    for l in rep_before["lines"]:
+        vr = api("POST", f"/api/reports/{rb_e2e['id']}/lines/{l['id']}/verify", "lin",
+                 json={"note": "E2E 员工本人逐票核实"})
+        check(f"逐票核实第 {l['seq']} 行", vr.status_code == 200 and vr.json()["verification"]["status"] == "verified",
+              vr.text[:150])
     r = api("POST", f"/api/reports/{rb_e2e['id']}/submit", "lin")
     check("提交报销单", r.status_code == 200 and r.json()["report"]["status"] == "submitted")
+    check("正式提交含员工本人真实性声明",
+          bool(r.json()["report"].get("truth_declaration")), str(r.json()["report"].get("truth_declaration")))
     # 财务：A 核准 600；B 退回补证
     r = api("POST", f"/api/finance/lines/{line_a['id']}/approve", "chen",
             json={"recognized_cents": 60000, "note": "全部公务"})
@@ -449,25 +461,268 @@ with client:
     # ---------------------------------------------------------------- 11. 演示动作 + 重置
     section("11. 演示剧本动作端点（重置后逐个真实执行）")
     r = api("POST", "/api/demo/reset", "admin", json={})
-    check("管理员重置演示数据", r.status_code == 200 and r.json()["counts"]["users"] == 10, r.text[:200])
+    check("管理员重置演示数据", r.status_code == 200 and r.json()["counts"]["users"] == 12, r.text[:200])
     # 重置会清空 sessions，重新登录 admin 取得新令牌
     r = client.post("/api/auth/login", json={"username": "admin", "password": "demo1234"})
     token["admin"] = r.json()["token"]
     for key in ["private-stay", "file-rename", "duplicate-receipt", "self-approve",
-                "manager-change", "receipt-lost", "denial-chain"]:
+                "manager-change", "receipt-lost", "denial-chain", "delegation-collaboration"]:
         r = api("POST", "/api/demo/action", "admin", json={"key": key})
         ok = r.status_code == 200 and r.json()["ok"] and r.json()["result"]["ok"]
         nsteps = len(r.json().get("result", {}).get("steps", [])) if r.status_code == 200 else 0
         check(f"演示动作 {key} 执行成功（{nsteps} 步）", ok, r.text[:300])
     r = api("GET", "/api/meta/scenarios")
-    check("场景目录含 7 个剧本", len(r.json()["scenarios"]) == 7)
-
+    check("场景目录含 8 个剧本（含受托申报）", len(r.json()["scenarios"]) == 8)
     # 重置后的演示链也应留下关键审计
     r = api("GET", "/api/ledger/audit", "admin")
     actions_after = {l["action"] for l in r.json()["logs"]}
     for must in ["org.change_manager", "line.deny_after_settlement", "report.close",
                  "repayment.submit", "receipt.dedup"]:
         check(f"重置后演示审计含 {must}", must in actions_after, str(sorted(actions_after))[:400])
+
+    # ---------------------------------------------------------------- 12. 受托申报（建议制）
+    section("12. 受托申报：限定授权、服务端裁剪、建议冲突、逐票核实、撤权/离职、责任追查")
+    # 第 11 节的受托剧本会消耗汉中草稿单，这里恢复全新种子基线再验证完整链路
+    r = api("POST", "/api/demo/reset", "admin", json={})
+    check("受托专章前重置到全新种子", r.status_code == 200 and r.json()["counts"]["delegations"] == 2, r.text[:200])
+    # 重置清空了会话，重新取得受托相关令牌
+    t2: dict[str, str] = {}
+    for u in ("lin", "sun", "zhao", "qian", "chen", "zhou", "wang", "admin"):
+        rr = client.post("/api/auth/login", json={"username": u, "password": "demo1234"})
+        check(f"重新登录 {u}", rr.status_code == 200, rr.text[:120])
+        t2[u] = rr.json()["token"]
+
+    def H2(u: str) -> dict:
+        return {"Authorization": f"Bearer {t2[u]}"}
+
+    def a2(method: str, path: str, user: str, **kw):
+        return client.request(method, path, headers=H2(user), **kw)
+
+    # 12.0 助理工作台与服务端裁剪
+    r = a2("GET", "/api/assistant/workspace", "zhao")
+    check("助理工作台 200", r.status_code == 200, r.text[:200])
+    ws = r.json()["delegations"]
+    check("赵敏同时持有两份受托授权（帮多人）", len(ws) == 2, str(len(ws)))
+    dlg_lin = next(d for d in ws if d["employee"]["name"] == "林晓")
+    dlg_sun = next(d for d in ws if d["employee"]["name"] == "孙鹏")
+    check("按本单授权范围隔开：孙鹏单不含林晓票甲",
+          all(x["receipt_no"] != "HOTEL-HZ-FOLIO-701" for x in dlg_sun["receipts"]))
+    check("林晓单含票甲/票乙两张授权票",
+          {x["receipt_no"] for x in dlg_lin["receipts"]} == {"HOTEL-HZ-FOLIO-701", "TRAIN-HZ-G2208"})
+    cropped_line = next(l for l in dlg_lin["lines"] if l["receipt_id"])
+    check("私人消费行金额不下发助理（服务端裁剪而非遮罩）",
+          cropped_line["private_cents"] is None and cropped_line["_private_cents_hidden"] is True,
+          str(cropped_line)[:200])
+    rc_jia = next(x for x in dlg_lin["receipts"] if x["receipt_no"] == "HOTEL-HZ-FOLIO-701")
+    check("完整卡号在结构化票面中被裁剪为尾号",
+          "6222021234567890123" not in str(rc_jia["sample"]) and "****" in str(rc_jia["sample"]),
+          str(rc_jia["sample"])[:200])
+    pe = next(l for l in dlg_lin["lines"] if l.get("payment_evidence"))["payment_evidence"]
+    check("付款依据中的完整卡号同样被裁剪", "6222021234567890123" not in pe and "****0123" in pe, pe)
+    check("助理响应不含其他单据字段（无 recognized/verify_note）",
+          all(k not in cropped_line for k in ("recognized_cents", "verify_note", "supplement_evidence")))
+
+    # 12.1 受托边界：助理不能作声明/批准/借款/改稿
+    rb_hz = next(x for x in a2("GET", "/api/reports", "lin").json()["reports"]
+                 if x["code"] == "RB-2026-1205-HZ")
+    full = a2("GET", f"/api/reports/{rb_hz['id']}", "lin").json()["report"]
+    line_jia = next(l for l in full["lines"] if l["receipt"]["receipt_no"] == "HOTEL-HZ-FOLIO-701")
+    r = a2("PUT", f"/api/lines/{line_jia['id']}", "zhao",
+           json={"receipt_id": line_jia["receipt_id"], "category": "住宿费",
+                 "paid_cents": 1, "business_cents": 1, "private_cents": 0})
+    check("助理直接改员工稿 → 403", r.status_code == 403, str(r.status_code))
+    r = a2("POST", "/api/loans", "zhao", json={"trip_id": full["trip_id"], "requested_cents": 100})
+    check("助理领取借款 → 403", r.status_code == 403, str(r.status_code))
+    r = a2("POST", f"/api/reports/{rb_hz['id']}/submit", "zhao")
+    check("助理代作真实性声明/正式提交 → 403", r.status_code == 403, str(r.status_code))
+    r = a2("GET", "/api/finance/queue", "zhao")
+    check("助理不能进入财务核定队列 → 403", r.status_code == 403)
+    r = a2("GET", "/api/ledger/audit", "zhao")
+    check("助理不能访问审计/台账 → 403", r.status_code == 403)
+    r = a2("GET", "/api/cashier/payments", "zhao")
+    check("助理不能进出纳资金端点（改收款账户/放款）→ 403", r.status_code == 403)
+    r = a2("POST", "/api/receipts", "zhao", json={
+        "receipt_no": "ZHAO-NO-1", "issuer": "无权登记", "total_cents": 1000})
+    check("助理不能自行登记票据 → 403", r.status_code == 403)
+    # 通用业务列表不得向助理泄露他人单据（受托材料只走裁剪后的工作台）
+    r = a2("GET", "/api/receipts", "zhao")
+    check("助理在通用票据库看不到他人票据", r.status_code == 200 and r.json()["receipts"] == [])
+    r = a2("GET", "/api/reports", "zhao")
+    check("助理在通用报销列表看不到他人报销单", r.status_code == 200 and r.json()["reports"] == [])
+    r = a2("GET", f"/api/reports/{rb_hz['id']}", "zhao")
+    check("助理直连他人报销单详情 → 404（只能走受托裁剪视图）", r.status_code == 404)
+    r = a2("POST", f"/api/trips/{full['trip_id']}/approve", "zhao",
+           json={"scope_note": "助理试图经理批准", "approved_scope": {}})
+    check("助理不能经理批准 → 403", r.status_code == 403)
+    # 超出本单票据授权范围的建议被拒
+    out_receipt = dlg_sun["receipts"][0]["id"]
+    r = a2("POST", f"/api/assistant/delegations/{dlg_lin['id']}/suggestions", "zhao",
+           json={"receipt_id": out_receipt, "category": "住宿费",
+                 "paid_cents": 40000, "business_cents": 40000, "private_cents": 0})
+    check("助理建议超出授权票据范围 → 403", r.status_code == 403 and r.json()["error"]["code"] == "forbidden")
+
+    # 12.2 员工并行改稿（建议制无需等待）：依据新付款凭证把票甲 800 改 720
+    r = a2("PUT", f"/api/lines/{line_jia['id']}", "lin", json={
+        "receipt_id": line_jia["receipt_id"], "category": "住宿费",
+        "description": "汉中住宿（新付款凭证核减）", "payer_type": "self", "payer_name": "",
+        "paid_cents": 72000, "business_cents": 72000, "private_cents": 0,
+        "service_start": "2026-12-03", "service_end": "2026-12-05",
+        "period_basis": "酒店复核房费720",
+        "payment_evidence": "新支付凭证 WX-20261206-NEW 扣款 720.00 元（卡号 ****9012）"})
+    check("员工依据新凭证即时改 720（不等待助理）", r.status_code == 200, r.text[:200])
+    coll = a2("GET", f"/api/reports/{rb_hz['id']}/collaboration", "lin").json()
+    s760 = next(s for s in coll["suggestions"] if s["kind"] == "line_draft")
+    check("助理第4分钟到达的 760 建议与员工 720 并列冲突（非最后保存者赢）",
+          s760["conflict_state"] == "conflict" and s760["status"] == "pending",
+          f"{s760['conflict_state']}/{s760['status']}")
+    check("建议携带据以整理的原字段值快照 800",
+          s760["base_snapshot"] is not None and s760["base_snapshot"]["paid_cents"] == 80000
+          and s760["payload"]["paid_cents"] == 76000, str(s760)[:200])
+
+    # 12.3 同金额但付款依据已换 → 仍判冲突
+    r = a2("PUT", f"/api/lines/{line_jia['id']}", "lin", json={
+        "receipt_id": line_jia["receipt_id"], "category": "住宿费",
+        "description": "汉中住宿两晚+迷你吧（私人）", "payer_type": "self", "payer_name": "林晓",
+        "paid_cents": 80000, "business_cents": 72000, "private_cents": 8000,
+        "service_start": "2026-12-03", "service_end": "2026-12-05",
+        "period_basis": "结账单：两晚房费各360，迷你吧80为私人",
+        "payment_evidence": "更换后的付款凭证 WX-NEW-999（同金额800，凭证号已换）"})
+    check("同金额换付款依据的修改成功", r.status_code == 200)
+    coll = a2("GET", f"/api/reports/{rb_hz['id']}/collaboration", "lin").json()
+    s760 = next(s for s in coll["suggestions"] if s["kind"] == "line_draft")
+    check("金额相同但付款依据已换仍标记冲突", s760["conflict_state"] == "conflict")
+
+    # 12.4 未决建议/问题阻止正式申报；员工拒绝 760、答复问题
+    r = a2("POST", f"/api/reports/{rb_hz['id']}/submit", "lin")
+    check("未裁决建议时正式申报被拦", r.status_code == 409
+          and r.json()["error"]["code"] in ("lines_not_verified", "suggestions_pending"))
+    # 即使先逐票核实，未决建议仍单独阻止申报（未决票据不能进入正式申报）
+    full = a2("GET", f"/api/reports/{rb_hz['id']}", "lin").json()["report"]
+    for l in full["lines"]:
+        a2("POST", f"/api/reports/{rb_hz['id']}/lines/{l['id']}/verify", "lin", json={"note": "先核实"})
+    r = a2("POST", f"/api/reports/{rb_hz['id']}/submit", "lin")
+    check("已核实但建议未决 → 409 suggestions_pending",
+          r.status_code == 409 and r.json()["error"]["code"] == "suggestions_pending", r.text[:200])
+    r = a2("POST", f"/api/suggestions/{s760['id']}/decide", "lin",
+           json={"action": "reject", "note": "新付款凭证为720，拒绝助理760解释"})
+    check("员工拒绝助理 760 建议", r.status_code == 200 and r.json()["suggestion"]["status"] == "rejected")
+    q = next(s for s in coll["suggestions"] if s["kind"] == "question")
+    r = a2("POST", f"/api/suggestions/{q['id']}/answer", "lin",
+           json={"answer": "迷你吧80已自行现金支付，与房费扣款分开"})
+    check("员工答复助理缺材料问题", r.status_code == 200 and r.json()["suggestion"]["status"] == "answered")
+    # 助理通过 API 再提一个缺材料问题，员工答复（覆盖 question.ask 完整往返）
+    r = a2("POST", f"/api/assistant/delegations/{dlg_lin['id']}/questions", "zhao", json={
+        "receipt_id": line_jia["receipt_id"],
+        "question": "请提供票甲最新 720 元付款凭证的流水号以便关联公务范围。"})
+    check("助理提出缺材料问题", r.status_code == 200 and r.json()["suggestion"]["kind"] == "question")
+    q2_id = r.json()["suggestion"]["id"]
+    r = a2("POST", f"/api/suggestions/{q2_id}/answer", "lin",
+           json={"answer": "流水号 WX-20261206-NEW，已填入付款依据。"})
+    check("员工答复新问题", r.status_code == 200 and r.json()["suggestion"]["status"] == "answered")
+
+    # 12.5 票乙：员工不等票甲，处理独立票；助理建议可采纳并自动建行
+    r = a2("POST", f"/api/assistant/delegations/{dlg_lin['id']}/suggestions", "zhao", json={
+        "receipt_id": next(x for x in dlg_lin["receipts"] if x["receipt_no"] == "TRAIN-HZ-G2208")["id"],
+        "category": "交通费", "description": "西安北-汉中高铁往返", "payer_type": "self",
+        "paid_cents": 26000, "business_cents": 26000, "private_cents": 0,
+        "service_start": "2026-12-03", "service_end": "2026-12-05",
+        "period_basis": "12306 客票日期与行程一致"})
+    check("助理对独立票乙提建议（与票甲并行）", r.status_code == 200)
+    s_yi = r.json()["suggestion"]
+    check("票乙员工稿未变，建议无冲突", s_yi["conflict_state"] == "none", s_yi["conflict_state"])
+    r = a2("POST", f"/api/suggestions/{s_yi['id']}/decide", "lin",
+           json={"action": "accept", "note": "本人核实后采纳"})
+    check("员工采纳票乙建议", r.status_code == 200 and r.json()["suggestion"]["status"] == "accepted")
+    full = a2("GET", f"/api/reports/{rb_hz['id']}", "lin").json()["report"]
+    yi_line = next(l for l in full["lines"] if l["receipt"]["receipt_no"] == "TRAIN-HZ-G2208")
+    check("采纳后建行的实际操作者标注为助理代填",
+          yi_line["assistant_filled"] is True and yi_line["last_edited_by_name"] == "赵敏"
+          and yi_line["last_edit_source"].startswith("assistant_suggestion:"), str(yi_line)[:200])
+
+    # 12.6 助理代填即使无冲突也必须员工逐票核实；核实后改动需重核
+    r = a2("POST", f"/api/reports/{rb_hz['id']}/submit", "lin")
+    check("代填行未逐票核实 → 409 lines_not_verified",
+          r.status_code == 409 and r.json()["error"]["code"] == "lines_not_verified", r.text[:200])
+    full = a2("GET", f"/api/reports/{rb_hz['id']}", "lin").json()["report"]
+    for l in full["lines"]:
+        vr = a2("POST", f"/api/reports/{rb_hz['id']}/lines/{l['id']}/verify", "lin",
+                json={"note": f"本人逐票核实第{l['seq']}行"})
+        check(f"逐票核实第 {l['seq']} 行", vr.status_code == 200)
+    full = a2("GET", f"/api/reports/{rb_hz['id']}", "lin").json()["report"]
+    check("全部费用行已本人核实", all(l["employee_verified"] for l in full["lines"]))
+    # 核实后再改票甲 → 指纹失效
+    a2("PUT", f"/api/lines/{line_jia['id']}", "lin", json={
+        "receipt_id": line_jia["receipt_id"], "category": "住宿费",
+        "description": "汉中住宿（核实后再次核减）", "payer_type": "self", "payer_name": "",
+        "paid_cents": 70000, "business_cents": 70000, "private_cents": 0,
+        "service_start": "2026-12-03", "service_end": "2026-12-05",
+        "period_basis": "再次核减700", "payment_evidence": "凭证 WX-700"})
+    r = a2("POST", f"/api/reports/{rb_hz['id']}/submit", "lin")
+    check("核实后内容再改需重核 → 409", r.status_code == 409
+          and r.json()["error"]["code"] in ("lines_not_verified", "verification_stale"), r.text[:200])
+    # 重新核实票甲后正式提交，绑定本人真实性声明
+    full = a2("GET", f"/api/reports/{rb_hz['id']}", "lin").json()["report"]
+    lj2 = next(l for l in full["lines"] if l["receipt"]["receipt_no"] == "HOTEL-HZ-FOLIO-701")
+    a2("POST", f"/api/reports/{rb_hz['id']}/lines/{lj2['id']}/verify", "lin", json={"note": "重核"})
+    r = a2("POST", f"/api/reports/{rb_hz['id']}/submit", "lin",
+           json={"declaration_text": "本人声明本单票据金额用途付款依据均经逐票核实真实"})
+    check("逐票核实+声明后正式提交成功",
+          r.status_code == 200 and r.json()["report"]["status"] == "submitted", r.text[:200])
+    submitted = a2("GET", f"/api/reports/{rb_hz['id']}", "chen").json()["report"]
+    check("经理/财务可见员工本人真实性声明", bool(submitted["truth_declaration"])
+          and "本人声明" in submitted["truth_declaration"]["declaration_text"])
+    check("经理/财务可见助理代填来源行", submitted["assistant_filled_seqs"] == [yi_line["seq"]],
+          str(submitted["assistant_filled_seqs"]))
+    check("正式提交后受托授权闭环为 closed",
+          all(d["status"] == "closed" for d in submitted["delegations"]))
+    # 原审核不省略：财务仍须对受托单逐行核定（代填不替代财务复核）
+    for l in submitted["lines"]:
+        rr = a2("POST", f"/api/finance/lines/{l['id']}/approve", "chen",
+                json={"recognized_cents": l["business_cents"], "note": "受托单仍逐行财务核定"})
+        check(f"财务对受托单第 {l['seq']} 行逐行核定（审核未省略）", rr.status_code == 200, rr.text[:160])
+    reviewed = a2("GET", f"/api/reports/{rb_hz['id']}", "chen").json()["report"]
+    check("受托单全部行核定后状态为 verified（原审核流程保留）",
+          reviewed["status"] == "verified", reviewed["status"])
+
+    # 12.7 责任追查：协作事件记录真实操作者与裁决项
+    trace = a2("GET", f"/api/reports/{rb_hz['id']}/collaboration", "lin").json()
+    etypes = {e["event_type"] for e in trace["events"]}
+    for must in ("delegation.create", "suggestion.create", "question.ask", "question.answer",
+                 "suggestion.reject", "suggestion.accept", "line.verify", "verification.reset"):
+        check(f"责任追查事件流含 {must}", must in etypes, str(sorted(etypes)))
+    check("每条建议保留真实助理操作者",
+          all(s["created_by_name"] == "赵敏" for s in trace["suggestions"]))
+    check("本人裁决项记录裁决人与结论",
+          all((s["decided_by_name"] in ("林晓", None)) for s in trace["suggestions"]))
+
+    # 12.8 撤权与助理离职：停止新取材料/新提交，旧建议受限保留
+    # 在孙鹏草稿单上演示撤权（该单仍为 draft）
+    rb_yl = next(x for x in a2("GET", "/api/reports", "sun").json()["reports"]
+                 if x["code"] == "RB-2026-1204-YL")
+    dlg_sun_id = next(d["id"] for d in a2("GET", "/api/delegations", "sun").json()["delegations"])
+    r = a2("POST", f"/api/delegations/{dlg_sun_id}/revoke", "sun", json={"reason": "E2E 撤权"})
+    check("员工撤权成功", r.status_code == 200 and r.json()["delegation"]["status"] == "revoked")
+    r = a2("POST", f"/api/assistant/delegations/{dlg_sun_id}/suggestions", "zhao", json={
+        "receipt_id": dlg_sun["receipts"][0]["id"], "category": "住宿费",
+        "paid_cents": 40000, "business_cents": 40000, "private_cents": 0})
+    check("撤权后助理旧页面保存 → 409 delegation_not_active",
+          r.status_code == 409 and r.json()["error"]["code"] == "delegation_not_active", r.text[:160])
+    ws_after = next(d for d in a2("GET", "/api/assistant/workspace", "zhao").json()["delegations"]
+                    if d["id"] == dlg_sun_id)
+    check("撤权后停止新材料下发但记录保留", ws_after["materials_stopped"] is True
+          and len(ws_after["receipts"]) == 0)
+    # 助理离职：停用钱亚男（其无授权，验证流程）；再验证停用后无法登录
+    r = a2("POST", "/api/admin/assistants/12/deactivate", "admin", json={"reason": "E2E 离职"})
+    check("管理员停用助理", r.status_code == 200 and r.json()["revoked_delegations"] == 0)
+    r = client.post("/api/auth/login", json={"username": "qian", "password": "demo1234"})
+    check("离职助理登录被拒 401", r.status_code == 401, str(r.status_code))
+
+    # 12.9 审计留痕覆盖受托关键动作
+    r = a2("GET", "/api/ledger/audit", "admin")
+    dl_actions = {l["action"] for l in r.json()["logs"]}
+    for must in ("delegation.create", "delegation.revoke", "suggestion.create", "question.ask",
+                 "suggestion.accept", "suggestion.reject", "line.verify", "assistant.deactivate"):
+        check(f"受托审计记录含 {must}", must in dl_actions, str(sorted(dl_actions))[:400])
 
 print(f"\n================ 验证结果：{PASS} 通过 / {FAIL} 失败 ================")
 if FAIL:

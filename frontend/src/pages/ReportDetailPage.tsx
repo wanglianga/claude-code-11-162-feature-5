@@ -87,8 +87,12 @@ export default function ReportDetailPage() {
           <div className="flex gap-8 flex-wrap">
             {canEditLines && <Btn onClick={() => setLineForm({ mode: 'add' })}>＋ 添加费用行</Btn>}
             {isOwner && r.status === 'draft' && r.lines.length > 0 && (
-              <Btn variant="success" disabled={busyAction} onClick={() => run(() => api.post(`/api/reports/${r.id}/submit`, {}), '报销单已提交，进入财务逐行核定')}>
-                提交报销单
+              <Btn variant="success" disabled={busyAction}
+                onClick={() => run(async () => {
+                  const declaration_text = '本人声明：本报销单全部票据、金额、公务/私人用途与付款依据均经本人逐票核实为真实、完整、与批准公务范围一致；助理代填内容仅为整理辅助，已由本人核实采用，本人承担真实性责任。'
+                  await api.post(`/api/reports/${r.id}/submit`, { declaration_text })
+                }, '已正式提交：真实性声明由本人作出，进入财务逐行核定')}>
+                逐票核实后正式提交
               </Btn>
             )}
             {isFinance && r.status === 'verified' && !stl && (
@@ -117,6 +121,49 @@ export default function ReportDetailPage() {
           <Notice tone="success">✅ 关单条件已满足：全部费用行终态、结算资金清结、追偿已清。</Notice>
         )}
       </Card>
+
+      {/* 受托申报：逐票核实进度 + 本人声明 + 助理代填来源 */}
+      {(r.delegations?.length || r.assistant_filled_seqs?.length || r.status === 'draft') && (
+        <Card title="受托申报与逐票核实（助理代填≠本人声明）">
+          {r.delegations && r.delegations.length > 0 && (
+            <div className="small mb-12">
+              本单受托授权：
+              {r.delegations.map((d) => (
+                <span key={d.id} className="inline-flex items-center gap-8" style={{ marginRight: 14 }}>
+                  <b>{d.assistant_name}</b> <Pill status={d.status} />
+                  <span className="muted">到期 {fmtDate(d.expires_at)}</span>
+                </span>
+              ))}
+              <div className="muted">受托仅限草稿分类、公务范围关联与缺材料提问；真实性声明、经理批准、借款领取、收款账户修改均不在受托范围。</div>
+            </div>
+          )}
+          {r.status === 'draft' && r.lines.length > 0 && (
+            (() => {
+              const verified = r.lines.filter((l) => l.employee_verified && !l.verification_stale).length
+              const total = r.lines.length
+              return (
+                <div className="mb-12">
+                  <div className="flex items-center gap-12">
+                    <b>逐票核实进度：{verified}/{total}</b>
+                    {verified === total
+                      ? <Pill status="accepted" text="全部已本人核实" />
+                      : <Pill status="orange" text="未全部核实，不能正式申报" />}
+                  </div>
+                  <div className="split-bar mt-8"><div className="b" style={{ width: `${(verified / total) * 100}%` }} /></div>
+                  {r.assistant_filled_seqs && r.assistant_filled_seqs.length > 0 && (
+                    <div className="small muted mt-8">其中第 {r.assistant_filled_seqs.join('、')} 行含助理代填，已逐票核实前不得视为本人同意。</div>
+                  )}
+                </div>
+              )
+            })()
+          )}
+          {r.truth_declaration && (
+            <Notice tone="success">
+              员工本人真实性声明（{fmtDateTime(r.truth_declaration.created_at)}）：{r.truth_declaration.declaration_text}
+            </Notice>
+          )}
+        </Card>
+      )}
 
       {/* 金额总览 */}
       <div className="stat-grid">
@@ -197,7 +244,13 @@ export default function ReportDetailPage() {
                 onVerify={() => setVerify(l)}
                 onReturn={() => setReturnLine(l)}
                 onReject={() => setRejectLine(l)}
-                onDeny={() => setDeny(l)} />
+                onDeny={() => setDeny(l)}
+                onLineVerify={async () => {
+                  const note = prompt(`逐票核实 #${l.seq}：确认票、金额、公务用途与付款依据真实一致？可填写核实说明`)
+                  if (note === null) return
+                  await run(() => api.post(`/api/reports/${r.id}/lines/${l.id}/verify`, { note: note || '本人逐票核实：票/金额/用途/付款依据一致' }),
+                    `第 ${l.seq} 行已由本人逐票核实`)
+                }} />
             ))}
           </div>
         )}
@@ -282,10 +335,10 @@ function PaymentRow({ p, isCashier, onExecute, onQuery }: { p: PaymentOrder; isC
   )
 }
 
-function LineCard({ line: l, r, role, isOwner, onEdit, onDelete, onSupplement, onVerify, onReturn, onReject, onDeny }: {
+function LineCard({ line: l, r, role, isOwner, onEdit, onDelete, onSupplement, onVerify, onReturn, onReject, onDeny, onLineVerify }: {
   line: ExpenseLine; r: Report; role: string; isOwner: boolean
   onEdit: () => void; onDelete: () => void; onSupplement: () => void; onVerify: () => void;
-  onReturn: () => void; onReject: () => void; onDeny: () => void
+  onReturn: () => void; onReject: () => void; onDeny: () => void; onLineVerify: () => void
 }) {
   const isFinance = role === 'finance' || role === 'admin'
   const splitPct = l.paid_cents > 0 ? Math.round((l.business_cents / l.paid_cents) * 100) : 100
@@ -309,6 +362,20 @@ function LineCard({ line: l, r, role, isOwner, onEdit, onDelete, onSupplement, o
               {' · '}服务期间：{l.service_start ? `${fmtDate(l.service_start)} ~ ${fmtDate(l.service_end)}` : <span className="pill pill-orange">未登记</span>}
             </div>
             {l.period_basis && <div className="small mt-8">📎 期间依据：{l.period_basis}</div>}
+            {l.payment_evidence && <div className="small mt-8">💳 付款依据：{l.payment_evidence}</div>}
+            {l.assistant_filled && (
+              <Notice tone="warn">该费用行最后由部门助理 <b>{l.last_edited_by_name}</b> 代填（来源 {l.last_edit_source}）。
+                助理代填不等于本人已声明真实，必须由你逐票核实后才能正式申报。</Notice>
+            )}
+            {l.employee_verified ? (
+              <Notice tone={l.verification_stale ? 'blocked' : 'success'}>
+                {l.verification_stale
+                  ? '核实后内容已变化，本次核实失效，必须重新逐票核实。'
+                  : <>✅ 员工本人已于 {fmtDateTime(l.employee_verified_at)} 逐票核实：{l.employee_verify_note || '票/金额/用途/付款依据一致'}</>}
+              </Notice>
+            ) : (
+              <Notice tone="warn">尚未逐票核实——即使没有技术冲突、即使金额相同，也须本人核实后才能正式申报。</Notice>
+            )}
             {l.supplement_evidence && <Notice tone="success" >补证材料：{l.supplement_evidence}{l.supplement_file ? `（文件：${l.supplement_file}）` : ''}</Notice>}
             {l.supplement_request && <Notice tone="warn">补正要求：{l.supplement_request}</Notice>}
             {l.verify_note && <div className="small mt-8" style={{ background: 'var(--gray-soft)', padding: '8px 10px', borderRadius: 8 }}>
@@ -330,6 +397,10 @@ function LineCard({ line: l, r, role, isOwner, onEdit, onDelete, onSupplement, o
             {isOwner && r.status === 'draft' && <>
               <Btn size="sm" variant="ghost" onClick={onEdit}>编辑行</Btn>
               <Btn size="sm" variant="danger" onClick={onDelete}>删除行</Btn>
+              <Btn size="sm" variant={l.employee_verified && !l.verification_stale ? 'ghost' : 'success'}
+                onClick={onLineVerify}>
+                {l.employee_verified && !l.verification_stale ? '重新逐票核实' : '✓ 本人逐票核实'}
+              </Btn>
             </>}
             {isOwner && l.status === 'returned' && <Btn size="sm" variant="warn" onClick={onSupplement}>补充材料</Btn>}
             {isFinance && l.status === 'submitted' && <>
@@ -362,6 +433,7 @@ function LineFormModal({ reportId, receipts, existing, onClose, onSaved }: {
   const [ss, setSs] = useState(existing?.service_start ?? '')
   const [se, setSe] = useState(existing?.service_end ?? '')
   const [basis, setBasis] = useState(existing?.period_basis ?? '')
+  const [evidence, setEvidence] = useState(existing?.payment_evidence ?? '')
   const [err, setErr] = useState<unknown>(null)
   const [busy, setBusy] = useState(false)
 
@@ -401,6 +473,7 @@ function LineFormModal({ reportId, receipts, existing, onClose, onSaved }: {
       receipt_id: receiptId, category, description: desc, payer_type: payerType, payer_name: payerName,
       paid_cents: paid, business_cents: biz, private_cents: priv,
       service_start: ss || null, service_end: se || null, period_basis: basis,
+      payment_evidence: evidence,
     }
     setBusy(true)
     try {
@@ -457,6 +530,9 @@ function LineFormModal({ reportId, receipts, existing, onClose, onSaved }: {
       </div>
       <Field label="服务期间依据（缺则可能被退回补证）">
         <Textarea value={basis} onChange={(e) => setBasis(e.target.value)} placeholder="如：酒店结账单逐晚明细 / 网约车行程单时间路线" />
+      </Field>
+      <Field label="付款依据（支付凭证/流水描述；受托助理仅见裁剪后内容，完整卡号服务端自动打码）">
+        <Input value={evidence} onChange={(e) => setEvidence(e.target.value)} placeholder="如：微信支付凭证 WX-xxx 扣款记录 / 招行流水号" />
       </Field>
       {err ? <ErrorBox error={err} /> : null}
       <div className="flex justify-between mt-16">

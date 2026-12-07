@@ -64,6 +64,10 @@ class ReportIn(BaseIn):
     title: str = ""
 
 
+class ReportSubmitIn(BaseIn):
+    declaration_text: str = ""
+
+
 class LineIn(BaseIn):
     receipt_id: int
     category: str = "其他"
@@ -76,6 +80,7 @@ class LineIn(BaseIn):
     service_start: str | None = None
     service_end: str | None = None
     period_basis: str = ""
+    payment_evidence: str = ""  # 付款依据（支付凭证/流水描述），更换即触发重核
 
 
 class LineUpdateIn(LineIn):
@@ -131,3 +136,64 @@ class RepaymentIn(BaseIn):
 
 class DemoActionIn(BaseIn):
     key: str
+
+
+class AssistantDeactivateIn(BaseIn):
+    reason: str = "助理离职/停用"
+
+
+# ---------------------------------------------------------------- 受托申报
+
+class DelegationCreateIn(BaseIn):
+    report_id: int
+    assistant_id: int
+    receipt_ids: list[int] = Field(default_factory=list)
+    # 可见字段白名单；仅这些票面/付款字段会被服务端发给助理
+    visible_fields: list[str] = Field(default_factory=list)
+    expires_at: str  # ISO 或 yyyy-mm-dd
+    note: str = ""
+
+
+class DelegationRevokeIn(BaseIn):
+    reason: str = ""
+
+
+class SuggestionIn(BaseIn):
+    receipt_id: int
+    line_id: int | None = None
+    category: str = "其他"
+    description: str = ""
+    payer_type: str = "self"
+    payer_name: str = ""
+    paid_cents: Cents = Field(gt=0)
+    business_cents: Cents = Field(ge=0)
+    private_cents: Cents = Field(ge=0)
+    service_start: str | None = None
+    service_end: str | None = None
+    period_basis: str = ""
+    payment_evidence: str = ""
+    note: str = ""
+
+
+class QuestionIn(BaseIn):
+    receipt_id: int
+    line_id: int | None = None
+    question: str = Field(min_length=2)
+
+
+class SuggestionDecisionIn(BaseIn):
+    action: str  # accept | reject
+    note: str = ""
+
+
+class AnswerQuestionIn(BaseIn):
+    answer: str = Field(min_length=1)
+
+
+class VerifyLineIn(BaseIn):
+    note: str = ""
+
+
+class DeclareIn(BaseIn):
+    confirm: bool = True
+    declaration_text: str = ""

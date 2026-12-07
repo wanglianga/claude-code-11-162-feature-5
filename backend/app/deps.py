@@ -9,7 +9,7 @@ from .db import get_db
 from .errors import ApiError, PermissionError_
 from .timeutil import iso
 
-ROLES = ("employee", "manager", "finance", "cashier", "admin")
+ROLES = ("employee", "manager", "finance", "cashier", "admin", "assistant")
 STAFF_ROLES = ("manager", "finance", "cashier", "admin")
 
 

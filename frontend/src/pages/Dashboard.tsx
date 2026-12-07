@@ -85,6 +85,7 @@ export default function DashboardPage() {
           <Stat label="全部付款单" value={String(cashPays.length)} sub="收付款统一台账" accent="purple" />
         </div>
       )}
+      {role === 'assistant' && <AssistantTodo />}
 
       <div className="grid grid-2">
         {/* 角色待办 */}
@@ -186,6 +187,43 @@ function Stat({ label, value, sub, accent }: { label: string; value: string; sub
       <div className="label">{label}</div>
       <div className="value">{value}</div>
       {sub && <div className="sub">{sub}</div>}
+    </div>
+  )
+}
+
+function AssistantTodo() {
+  const ws = useApi(() => api.get<{ delegations: any[] }>('/api/assistant/workspace'), [])
+  const items = ws.data?.delegations ?? []
+  const active = items.filter((d) => d.status === 'active')
+  const stopped = items.filter((d) => d.status !== 'active')
+  const pending = items.reduce((s, d) => s + (d.pending_suggestions ?? 0), 0)
+  return (
+    <div className="grid grid-2">
+      <Card title={`🤝 我的受托授权（有效 ${active.length}）`} extra={<Link to="/assistant">受托工作台 →</Link>}>
+        {active.length === 0 && <div className="empty">当前没有有效受托授权。</div>}
+        {active.map((d) => (
+          <div key={d.id} className="checkline">
+            <span className="mark">📥</span>
+            <div className="grow">
+              <b className="mono">{d.code}</b> · 委托人 {d.employee?.name} · {d.report?.code}
+              <div className="small muted">{d.receipts?.length ?? 0} 张授权票 · 到期 {d.expires_at?.slice(0, 16).replace('T', ' ')}</div>
+            </div>
+            {d.pending_suggestions ? <Pill status="orange" text={`待员工处理 ${d.pending_suggestions}`} /> : <Pill status="active" text="可整理" />}
+          </div>
+        ))}
+        {stopped.length > 0 && (
+          <div className="small muted mt-12">已终止授权 {stopped.length} 份（撤权/到期/闭环），停止新材料下发，已有建议受限保留。</div>
+        )}
+        <div className="small muted mt-8">待员工处理建议/问题合计：{pending}；你不能作真实性声明、批准、借款或改账户。</div>
+      </Card>
+      <Card title="受托边界提醒">
+        <div className="small" style={{ lineHeight: 1.9 }}>
+          ✅ 可以做：草稿公务分类、公务范围关联、就缺材料向员工提问、提交独立代整理建议。<br />
+          ⛔ 不能做：替员工声明真实、经理批准、领取借款、修改收款账户、直接覆盖员工稿。<br />
+          🔒 服务端已裁剪：私人消费行金额、完整卡号、其他单据内容不会下发到你的页面。<br />
+          ⏱️ 授权到期或员工撤权后，旧页面再保存会被服务端拒绝（不存在“最后保存者赢”）。
+        </div>
+      </Card>
     </div>
   )
 }

@@ -11,7 +11,7 @@ from ..errors import NotFoundError
 from ..scope import visible_owner_ids
 from ..serializers import report_dict, line_dict
 from .. import services
-from ..schemas import ReportIn, LineIn, LineUpdateIn, SupplementIn
+from ..schemas import ReportIn, ReportSubmitIn, LineIn, LineUpdateIn, SupplementIn
 
 router = APIRouter(prefix="/api", tags=["reports"])
 
@@ -70,9 +70,11 @@ def delete_line(line_id: int, user: sqlite3.Row = Depends(current_user),
 
 
 @router.post("/reports/{report_id}/submit")
-def submit_report(report_id: int, user: sqlite3.Row = Depends(current_user),
-                   conn: sqlite3.Connection = Depends(get_db)):
-    row = services.submit_report(conn, user, report_id)
+def submit_report(report_id: int, body: ReportSubmitIn | None = None,
+                  user: sqlite3.Row = Depends(current_user),
+                  conn: sqlite3.Connection = Depends(get_db)):
+    declaration = body.declaration_text if body else ""
+    row = services.submit_report(conn, user, report_id, declaration)
     return {"report": report_dict(conn, row)}
 
 

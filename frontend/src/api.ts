@@ -127,6 +127,16 @@ export const STATUS_LABEL: Record<string, { text: string; cls: string }> = {
   unknown: { text: '结果未知', cls: 'orange' },
   partially_repaid: { text: '部分追回', cls: 'orange' },
   repaid: { text: '已追回', cls: 'green' },
+  // 受托申报
+  active: { text: '授权有效', cls: 'green' },
+  revoked: { text: '已撤权', cls: 'red' },
+  expired: { text: '已到期', cls: 'gray' },
+  accepted: { text: '已采纳', cls: 'green' },
+  answered: { text: '已答复', cls: 'teal' },
+  superseded: { text: '被新建议取代', cls: 'gray' },
+  obsolete: { text: '依据已失效', cls: 'gray' },
+  conflict: { text: '并列冲突', cls: 'red' },
+  none: { text: '无冲突', cls: 'green' },
 }
 
 export function statusPill(status: string) {
@@ -140,6 +150,7 @@ export const ROLE_LABEL: Record<string, string> = {
   finance: '财务复核',
   cashier: '出纳',
   admin: '管理员',
+  assistant: '部门助理',
 }
 
 export const PAYER_LABEL: Record<string, string> = {

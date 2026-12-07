@@ -90,6 +90,23 @@ def line_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
     d["receipt"] = receipt_dict(conn, rcpt) if rcpt else None
     verifier = user_by_id(conn, row["verified_by"])
     d["verified_by_name"] = verifier["name"] if verifier else None
+    # 受托申报：逐票核实状态与实际填稿操作者
+    v = conn.execute(
+        "SELECT * FROM line_verifications WHERE line_id=? AND status='verified' ORDER BY id DESC LIMIT 1",
+        (row["id"],),
+    ).fetchone()
+    d["employee_verified"] = bool(v)
+    d["employee_verified_at"] = v["created_at"] if v else None
+    d["employee_verify_note"] = v["note"] if v else ""
+    if v:
+        fp = jloads(v["fingerprint_json"], {})
+        d["verification_stale"] = fp != {k: (row[k] if k in row.keys() else None)
+                                         for k in fp.keys()}
+    else:
+        d["verification_stale"] = False
+    d["last_edited_by_name"] = row["last_edited_by_name"] if "last_edited_by_name" in row.keys() else ""
+    d["last_edit_source"] = row["last_edit_source"] if "last_edit_source" in row.keys() else "self"
+    d["assistant_filled"] = d["last_edit_source"] != "self"
     return d
 
 
@@ -116,6 +133,28 @@ def report_dict(conn: sqlite3.Connection, row: sqlite3.Row, *, include_lines: bo
     ).fetchall()
     d["payments"] = [payment_dict(conn, p) for p in pays]
     d["closure"] = closure_status(conn, row["id"])
+    # 受托申报：助理代填来源、逐票核实进度与员工本人真实性声明
+    d["assistant_filled_seqs"] = [
+        l["seq"] for l in lines if l["last_edit_source"] not in ("self", "", None)
+    ] if lines else []
+    d["verified_line_ids"] = [
+        r["line_id"] for r in conn.execute(
+            "SELECT line_id FROM line_verifications WHERE report_id=? AND status='verified'", (row["id"],)
+        ).fetchall()
+    ]
+    decl = conn.execute(
+        "SELECT * FROM truth_declarations WHERE report_id=? ORDER BY id DESC LIMIT 1", (row["id"],)
+    ).fetchone()
+    d["truth_declaration"] = dict(decl) if decl else None
+    delegs = conn.execute(
+        "SELECT dg.*, u.name AS assistant_name FROM delegations dg "
+        "JOIN users u ON u.id=dg.assistant_id WHERE dg.report_id=? ORDER BY dg.id", (row["id"],)
+    ).fetchall()
+    d["delegations"] = [
+        {k: x[k] for k in ("id", "code", "status", "assistant_id", "assistant_name", "expires_at",
+                           "revoke_reason", "revoked_at")}
+        for x in delegs
+    ]
     return d
 
 

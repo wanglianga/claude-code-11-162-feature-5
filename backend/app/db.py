@@ -28,10 +28,11 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     name TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('employee','manager','finance','cashier','admin')),
+    role TEXT NOT NULL CHECK(role IN ('employee','manager','finance','cashier','admin','assistant')),
     department TEXT NOT NULL DEFAULT '',
     manager_id INTEGER REFERENCES users(id),
     active INTEGER NOT NULL DEFAULT 1,
+    deactivated_at TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -147,6 +148,13 @@ CREATE TABLE IF NOT EXISTS expense_lines (
     denied_reason TEXT NOT NULL DEFAULT '',
     denied_by INTEGER REFERENCES users(id),
     denied_at TEXT,
+    -- 受托申报：付款依据（支付凭证/流水描述）；每次更换都进入核实指纹
+    payment_evidence TEXT NOT NULL DEFAULT '',
+    -- 该行最后一次内容的实际操作者（员工本人，或采纳建议时代填的助理）
+    last_edited_by INTEGER REFERENCES users(id),
+    last_edited_by_name TEXT NOT NULL DEFAULT '',
+    -- 最后内容来源：self 员工本人 | assistant_suggestion:<id> 助理代填建议
+    last_edit_source TEXT NOT NULL DEFAULT 'self',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -277,6 +285,106 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at);
+
+-- ====================================================================
+-- 受托申报（限定单据的部门助理代整理；本实现协作协议 = 建议制 suggestion）
+-- ====================================================================
+
+-- 员工就“一份本人报销单”向一名助理发出的受托授权
+CREATE TABLE IF NOT EXISTS delegations (
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    report_id INTEGER NOT NULL REFERENCES reports(id),
+    employee_id INTEGER NOT NULL REFERENCES users(id),
+    assistant_id INTEGER NOT NULL REFERENCES users(id),
+    -- 授权可见字段白名单（JSON 数组）；服务端按此裁剪，不做前端遮罩
+    visible_fields_json TEXT NOT NULL DEFAULT '[]',
+    -- 允许助理代整理的票据 id 白名单（JSON 数组）；授权范围之外的票/单一律不可见
+    receipt_scope_json TEXT NOT NULL DEFAULT '[]',
+    expires_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK(status IN ('active','revoked','expired','closed')),
+    revoke_reason TEXT NOT NULL DEFAULT '',
+    revoked_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deleg_employee ON delegations(employee_id);
+CREATE INDEX IF NOT EXISTS idx_deleg_assistant ON delegations(assistant_id);
+CREATE INDEX IF NOT EXISTS idx_deleg_report ON delegations(report_id);
+
+-- 助理代整理建议（草稿分类 / 公务范围关联 / 缺材料问题），携带建议所依据的原值快照
+CREATE TABLE IF NOT EXISTS assistant_suggestions (
+    id INTEGER PRIMARY KEY,
+    delegation_id INTEGER NOT NULL REFERENCES delegations(id),
+    report_id INTEGER NOT NULL REFERENCES reports(id),
+    receipt_id INTEGER NOT NULL REFERENCES receipts(id),
+    -- 关联的员工稿费用行；员工尚未建行时为空（建议可先于建行提出，员工采纳时建行）
+    line_id INTEGER REFERENCES expense_lines(id),
+    kind TEXT NOT NULL CHECK(kind IN ('line_draft','question')),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','accepted','rejected','superseded','obsolete','answered')),
+    -- 建议载荷（金额/分类/付款人/期间/缺材料问题等）
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    -- 建议所依据的员工稿原值快照（base_*）；员工稿已变才显示冲突，未变则可直接采用
+    base_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    conflict_state TEXT NOT NULL DEFAULT 'none'
+        CHECK(conflict_state IN ('none','conflict','obsolete')),
+    employee_decision_note TEXT NOT NULL DEFAULT '',
+    decided_by INTEGER REFERENCES users(id),
+    decided_at TEXT,
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sugg_deleg ON assistant_suggestions(delegation_id);
+CREATE INDEX IF NOT EXISTS idx_sugg_report ON assistant_suggestions(report_id);
+CREATE INDEX IF NOT EXISTS idx_sugg_status ON assistant_suggestions(status);
+
+-- 员工对本人稿每票的逐票核实记录；正式真实性声明必须全部通过
+CREATE TABLE IF NOT EXISTS line_verifications (
+    id INTEGER PRIMARY KEY,
+    report_id INTEGER NOT NULL REFERENCES reports(id),
+    line_id INTEGER NOT NULL REFERENCES expense_lines(id),
+    -- 核实时锁定的票/金额/用途/付款依据指纹（JSON）；相关内容再改需重核
+    fingerprint_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'verified' CHECK(status IN ('verified','reset')),
+    verified_by INTEGER NOT NULL REFERENCES users(id),
+    verified_by_name TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    reset_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lv_report ON line_verifications(report_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_lv_line_active
+    ON line_verifications(line_id) WHERE status='verified';
+
+-- 正式提交时员工本人的真实性声明（助理不能代作）；每次提交/重核后重新声明
+CREATE TABLE IF NOT EXISTS truth_declarations (
+    id INTEGER PRIMARY KEY,
+    report_id INTEGER NOT NULL REFERENCES reports(id),
+    employee_id INTEGER NOT NULL REFERENCES users(id),
+    declaration_text TEXT NOT NULL,
+    line_fingerprints_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decl_report ON truth_declarations(report_id);
+
+-- 协作事件流：实际等待、本人裁决项、每处真实操作者的责任追查事实
+CREATE TABLE IF NOT EXISTS collaboration_events (
+    id INTEGER PRIMARY KEY,
+    delegation_id INTEGER REFERENCES delegations(id),
+    report_id INTEGER NOT NULL REFERENCES reports(id),
+    actor_id INTEGER REFERENCES users(id),
+    actor_name TEXT NOT NULL DEFAULT '',
+    actor_role TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cevent_report ON collaboration_events(report_id);
+CREATE INDEX IF NOT EXISTS idx_cevent_deleg ON collaboration_events(delegation_id);
 """
 
 
@@ -289,8 +397,29 @@ def connect(db_file: Path | str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _apply_migrations(conn: sqlite3.Connection) -> None:
+    """对已存在的旧库做幂等的增量迁移（SQLite 不支持 ADD COLUMN IF NOT EXISTS）。"""
+    def cols(table: str) -> set[str]:
+        return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    line_cols = cols("expense_lines")
+    for ddl in (
+        "ALTER TABLE expense_lines ADD COLUMN payment_evidence TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE expense_lines ADD COLUMN last_edited_by INTEGER",
+        "ALTER TABLE expense_lines ADD COLUMN last_edited_by_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE expense_lines ADD COLUMN last_edit_source TEXT NOT NULL DEFAULT 'self'",
+    ):
+        col = ddl.split("ADD COLUMN")[1].strip().split()[0]
+        if col not in line_cols:
+            conn.execute(ddl)
+    user_cols = cols("users")
+    if "deactivated_at" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN deactivated_at TEXT")
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    _apply_migrations(conn)
     conn.commit()
 
 

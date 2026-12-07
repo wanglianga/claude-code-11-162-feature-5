@@ -5,7 +5,8 @@ import { ApiError } from '../api'
 import { Btn, ErrorBox, Field, Input } from '../components/ui'
 
 const QUICK = [
-  { u: 'lin', label: '林晓 · 员工（主案例）' },
+  { u: 'lin', label: '林晓 · 员工（主案例/委托人）' },
+  { u: 'zhao', label: '赵敏 · 部门助理（受托整理）' },
   { u: 'zhou', label: '周建国 · 经理' },
   { u: 'chen', label: '陈静 · 财务复核' },
   { u: 'wang', label: '王秀兰 · 出纳' },
@@ -13,7 +14,7 @@ const QUICK = [
   { u: 'he', label: '何静 · 待还/回执丢失' },
   { u: 'zheng', label: '郑凯 · 追偿案例' },
   { u: 'li', label: '李海涛 · 新经理' },
-  { u: 'sun', label: '孙鹏 · 代付案例' },
+  { u: 'sun', label: '孙鹏 · 代付/第二委托人' },
 ]
 
 export default function LoginPage() {
@@ -49,6 +50,7 @@ export default function LoginPage() {
             <li>逐行登记真实付款人、服务期间、公务/私人范围与原票据身份</li>
             <li>财务按证据认定可报金额：800 元旅店票最多认 600 元</li>
             <li>净额结清：500 借款抵 800 核定，第 3 日仅付净额 300</li>
+            <li>受托申报：助理建议制代整理、服务端裁剪票面、逐票核实与本人真实性声明</li>
             <li>票据占用、补证身份、未知付款查询、事后追偿与关单闸门</li>
           </ul>
           <div className="small" style={{ opacity: .8, marginTop: 'auto' }}>

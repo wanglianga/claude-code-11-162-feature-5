@@ -11,20 +11,33 @@ from ..seed import reset_demo
 from ..demo_actions import run_action
 from ..serializers import user_brief
 from .. import services
-from ..schemas import OrgChangeIn, DemoActionIn
+from .. import delegation as delegation_svc
+from ..schemas import OrgChangeIn, DemoActionIn, AssistantDeactivateIn
 
 router = APIRouter(prefix="/api", tags=["admin-demo"])
 
 ADMIN = require_roles("admin")
 
 
+def services_deactivate(conn, user, assistant_id, reason):
+    return delegation_svc.deactivate_assistant(conn, user, assistant_id, reason)
+
+
 @router.get("/users")
 def list_users(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
-    # 经理需要看到本部门人员以便组织管理/审批；其余角色按范围返回
-    if user["role"] == "employee":
+    # 经理需要看到本部门人员以便组织管理/审批；员工/助理只返回本人，避免跨单人员目录暴露
+    if user["role"] in ("employee", "assistant"):
         return {"users": [user_brief(user)]}
     rows = conn.execute("SELECT * FROM users WHERE active=1 ORDER BY id").fetchall()
     return {"users": [user_brief(r) for r in rows]}
+
+
+@router.post("/admin/assistants/{assistant_id}/deactivate")
+def deactivate_assistant(assistant_id: int, body: AssistantDeactivateIn,
+                         user: sqlite3.Row = Depends(ADMIN),
+                         conn: sqlite3.Connection = Depends(get_db)):
+    result = services_deactivate(conn, user, assistant_id, body.reason)
+    return {"ok": True, **result}
 
 
 @router.get("/org-changes")
@@ -55,9 +68,11 @@ def demo_reset(user: sqlite3.Row = Depends(ADMIN), conn: sqlite3.Connection = De
     reset_demo(conn)
     counts = {}
     for t in ("users", "trips", "receipts", "reports", "expense_lines", "loans",
-              "settlements", "payment_orders", "adjustments", "ledger_entries", "audit_logs"):
+              "settlements", "payment_orders", "adjustments", "ledger_entries", "audit_logs",
+              "delegations", "assistant_suggestions", "line_verifications",
+              "truth_declarations", "collaboration_events"):
         counts[t] = conn.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
-    return {"ok": True, "seed_version": "hj-travel-demo-v1-20261206", "counts": counts}
+    return {"ok": True, "seed_version": "hj-travel-demo-v2-20261207", "counts": counts}
 
 
 @router.post("/demo/action")

@@ -294,12 +294,14 @@ def add_line(conn: sqlite3.Connection, user: sqlite3.Row, report_id: int, data: 
         cur = conn.execute(
             """INSERT INTO expense_lines (report_id, seq, receipt_id, category, description,
                   payer_type, payer_name, paid_cents, business_cents, private_cents,
-                  service_start, service_end, period_basis, status, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)""",
+                  service_start, service_end, period_basis, status, payment_evidence,
+                  last_edited_by, last_edited_by_name, last_edit_source, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?,?,?, 'self', ?, ?)""",
             (report_id, seq_row["s"], receipt["id"], data.get("category", "其他"),
              data.get("description", ""), data.get("payer_type", "self"), data.get("payer_name", ""),
              paid, biz, priv, data.get("service_start") or receipt["service_start"],
-             data.get("service_end") or receipt["service_end"], data.get("period_basis", ""), ts, ts),
+             data.get("service_end") or receipt["service_end"], data.get("period_basis", ""),
+             data.get("payment_evidence", ""), user["id"], user["name"], ts, ts),
         )
     except sqlite3.IntegrityError as exc:
         raise ConflictError("该票据已有有效占用行，不能重复认领", code="receipt_occupied") from exc
@@ -307,8 +309,37 @@ def add_line(conn: sqlite3.Connection, user: sqlite3.Row, report_id: int, data: 
     conn.execute("UPDATE reports SET updated_at=? WHERE id=?", (ts, report_id))
     audit(conn, actor_id=user["id"], actor_name=user["name"], action="line.add",
           entity_type="expense_line", entity_id=lid,
-          detail={"receipt_no": receipt["receipt_no"], "paid_cents": paid, "business_cents": biz})
+          detail={"receipt_no": receipt["receipt_no"], "paid_cents": paid, "business_cents": biz,
+                  "payment_evidence": data.get("payment_evidence", "")})
     return conn.execute("SELECT * FROM expense_lines WHERE id=?", (lid,)).fetchone()
+
+
+# 进入逐票核实指纹的字段；其中任一变化都要求员工重新核实
+LINE_FINGERPRINT_KEYS = (
+    "receipt_id", "category", "description", "payer_type", "payer_name",
+    "paid_cents", "business_cents", "private_cents", "service_start", "service_end",
+    "period_basis", "payment_evidence",
+)
+
+
+def line_fingerprint(line: sqlite3.Row | dict) -> dict[str, Any]:
+    d = dict(line)
+    return {k: d.get(k) for k in LINE_FINGERPRINT_KEYS}
+
+
+def _reset_line_verifications(conn, report_id: int, line_id: int, reason: str) -> None:
+    """费用行相关内容变更后，旧核实失效（需员工逐票重核）。"""
+    cur = conn.execute(
+        "UPDATE line_verifications SET status='reset', reset_at=? WHERE line_id=? AND status='verified'",
+        (iso(), line_id),
+    )
+    if cur.rowcount > 0:
+        conn.execute(
+            "INSERT INTO collaboration_events (report_id, actor_id, actor_name, actor_role, event_type, detail_json, created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (report_id, None, "系统", "system", "verification.reset",
+             json.dumps({"line_id": line_id, "reason": reason}, ensure_ascii=False), iso()),
+        )
 
 
 def update_line(conn, user, line_id: int, data: dict[str, Any]) -> sqlite3.Row:
@@ -322,16 +353,22 @@ def update_line(conn, user, line_id: int, data: dict[str, Any]) -> sqlite3.Row:
     paid = int(data["paid_cents"]); biz = int(data["business_cents"]); priv = int(data["private_cents"])
     if biz + priv != paid:
         raise ValidationError_("公务+私人拆分必须等于实付金额")
+    before = line_fingerprint(line)
     ts = iso()
     conn.execute(
         """UPDATE expense_lines SET receipt_id=?, category=?, description=?, payer_type=?, payer_name=?,
                paid_cents=?, business_cents=?, private_cents=?, service_start=?, service_end=?,
-               period_basis=?, updated_at=? WHERE id=?""",
+               period_basis=?, payment_evidence=?, last_edited_by=?, last_edited_by_name=?,
+               last_edit_source='self', updated_at=? WHERE id=?""",
         (data["receipt_id"], data.get("category", "其他"), data.get("description", ""),
          data.get("payer_type", "self"), data.get("payer_name", ""), paid, biz, priv,
-         data.get("service_start"), data.get("service_end"), data.get("period_basis", ""), ts, line_id),
+         data.get("service_start"), data.get("service_end"), data.get("period_basis", ""),
+         data.get("payment_evidence", ""), user["id"], user["name"], ts, line_id),
     )
-    return conn.execute("SELECT * FROM expense_lines WHERE id=?", (line_id,)).fetchone()
+    updated = conn.execute("SELECT * FROM expense_lines WHERE id=?", (line_id,)).fetchone()
+    if line_fingerprint(updated) != before:
+        _reset_line_verifications(conn, r["id"], line_id, "员工本人修改了费用行内容")
+    return updated
 
 
 def delete_line(conn, user, line_id: int) -> None:
@@ -342,25 +379,87 @@ def delete_line(conn, user, line_id: int) -> None:
     ensure_owner(conn, r, user, "报销单")
     if r["status"] != "draft":
         raise ConflictError("报销单已提交，不能删除费用行")
+    conn.execute("DELETE FROM line_verifications WHERE line_id=?", (line_id,))
+    conn.execute("DELETE FROM assistant_suggestions WHERE line_id=?", (line_id,))
     conn.execute("DELETE FROM expense_lines WHERE id=?", (line_id,))
     audit(conn, actor_id=user["id"], actor_name=user["name"], action="line.delete",
           entity_type="expense_line", entity_id=line_id)
 
 
-def submit_report(conn, user, report_id: int) -> sqlite3.Row:
+def submit_report(conn, user, report_id: int, declaration_text: str = "") -> sqlite3.Row:
     r = _get_report_owned(conn, user, report_id)
     if r["status"] != "draft":
         raise ConflictError(f"报销单状态为 {r['status']}，不能提交")
-    cnt = conn.execute("SELECT COUNT(*) c FROM expense_lines WHERE report_id=?", (report_id,)).fetchone()["c"]
+    lines = conn.execute(
+        "SELECT * FROM expense_lines WHERE report_id=? ORDER BY seq", (report_id,)
+    ).fetchall()
+    cnt = len(lines)
     if cnt == 0:
         raise ValidationError_("报销单至少需要一条费用行")
+    # 受托申报闸门 1：每张票都必须由员工本人逐票核实（含助理代填与无技术冲突的行）
+    verified_line_ids = {
+        row["line_id"] for row in conn.execute(
+            "SELECT line_id FROM line_verifications WHERE report_id=? AND status='verified'", (report_id,)
+        ).fetchall()
+    }
+    unverified = [l for l in lines if l["id"] not in verified_line_ids]
+    if unverified:
+        raise ConflictError(
+            "还有费用行未经员工本人逐票核实，不能正式申报；助理代填无论是否冲突都必须本人核实",
+            code="lines_not_verified",
+            details={"unverified_line_ids": [l["id"] for l in unverified],
+                     "unverified_seq": [l["seq"] for l in unverified]},
+        )
+    # 核实后内容又被改动 → 指纹失效，必须重核
+    stale = []
+    for l in lines:
+        v = conn.execute(
+            "SELECT fingerprint_json FROM line_verifications WHERE line_id=? AND status='verified'",
+            (l["id"],),
+        ).fetchone()
+        if v and json.loads(v["fingerprint_json"]) != line_fingerprint(l):
+            stale.append(l["seq"])
+    if stale:
+        raise ConflictError(
+            f"第 {stale} 行核实后票/金额/用途/付款依据发生变化，必须重新逐票核实",
+            code="verification_stale", details={"stale_seq": stale},
+        )
+    # 受托申报闸门 2：不得有未决助理建议（并列冲突未裁决，本票不能进入正式申报）
+    pending = conn.execute(
+        "SELECT id, receipt_id, kind FROM assistant_suggestions WHERE report_id=? AND status='pending'",
+        (report_id,),
+    ).fetchall()
+    if pending:
+        raise ConflictError(
+            "有助理建议/缺材料问题尚未由员工处理，未决票据不能进入正式申报",
+            code="suggestions_pending",
+            details={"pending_suggestion_ids": [p["id"] for p in pending]},
+        )
     ts = iso()
+    # 员工本人真实性声明（助理不能代作）
+    fingerprints = [line_fingerprint(l) for l in lines]
+    decl = (declaration_text or "").strip() or (
+        "本人声明：本报销单全部票据、金额、公务/私人用途与付款依据均经本人逐票核实为真实、完整、与批准公务范围一致；"
+        "助理代填内容仅为整理辅助，已由本人核实采用，本人承担真实性责任。"
+    )
+    conn.execute(
+        "INSERT INTO truth_declarations (report_id, employee_id, declaration_text, line_fingerprints_json, created_at)"
+        " VALUES (?,?,?,?,?)",
+        (report_id, user["id"], decl, json.dumps(fingerprints, ensure_ascii=False), ts),
+    )
     conn.execute("UPDATE expense_lines SET status='submitted', updated_at=? WHERE report_id=? AND status='draft'",
                  (ts, report_id))
     conn.execute("UPDATE reports SET status='submitted', submitted_at=?, updated_at=? WHERE id=?",
                  (ts, ts, report_id))
+    # 受托授权随正式提交闭环
+    conn.execute(
+        "UPDATE delegations SET status='closed', updated_at=? WHERE report_id=? AND status='active'",
+        (ts, report_id),
+    )
     audit(conn, actor_id=user["id"], actor_name=user["name"], action="report.submit",
-          entity_type="report", entity_id=report_id, detail={"lines": cnt})
+          entity_type="report", entity_id=report_id,
+          detail={"lines": cnt, "truth_declared": True,
+                  "assistant_filled_lines": [l["seq"] for l in lines if l["last_edit_source"] != "self"]})
     return conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
 
 

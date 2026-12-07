@@ -1,5 +1,5 @@
 // 金额一律为整数分（*_cents）；展示用 yuan 字符串由 format.ts 处理。
-export type Role = 'employee' | 'manager' | 'finance' | 'cashier' | 'admin'
+export type Role = 'employee' | 'manager' | 'finance' | 'cashier' | 'admin' | 'assistant'
 
 export interface UserBrief {
   id: number
@@ -71,6 +71,14 @@ export interface ExpenseLine {
   service_start?: string | null
   service_end?: string | null
   period_basis: string
+  payment_evidence?: string
+  last_edited_by_name?: string
+  last_edit_source?: string
+  assistant_filled?: boolean
+  employee_verified?: boolean
+  employee_verified_at?: string | null
+  employee_verify_note?: string
+  verification_stale?: boolean
   receipt?: Receipt
 }
 
@@ -213,6 +221,19 @@ export interface Report {
   adjustments: Adjustment[]
   payments: PaymentOrder[]
   closure: Closure
+  assistant_filled_seqs?: number[]
+  verified_line_ids?: number[]
+  truth_declaration?: TruthDeclaration | null
+  delegations?: {
+    id: number
+    code: string
+    status: string
+    assistant_id: number
+    assistant_name: string
+    expires_at: string
+    revoke_reason: string
+    revoked_at?: string | null
+  }[]
 }
 
 export interface LedgerEntry {
@@ -248,4 +269,159 @@ export interface DemoResult {
   blocked?: boolean
   steps: DemoStep[]
   summary: string
+}
+
+// ---------------------------------------------------------------- 受托申报
+export interface AssistantBrief {
+  id: number
+  username: string
+  name: string
+  role: 'assistant'
+  department: string
+  active: number
+}
+
+export interface CroppedReceipt {
+  id: number
+  receipt_no: string
+  issuer?: string
+  kind?: string
+  title?: string
+  total_cents?: number
+  service_start?: string | null
+  service_end?: string | null
+  period_evidence?: string
+  file_name?: string
+  sample?: any
+  _cropped?: boolean
+  _allowed_fields?: string[]
+}
+
+export interface CroppedLine {
+  id: number
+  seq: number
+  receipt_id: number
+  category?: string
+  description?: string
+  business_cents?: number
+  payer_type?: string
+  payer_name?: string
+  service_start?: string | null
+  service_end?: string | null
+  period_basis?: string
+  payment_evidence?: string
+  private_cents: null
+  _private_cents_hidden: boolean
+  _cropped?: boolean
+}
+
+export interface SuggestionPayload {
+  category?: string
+  description?: string
+  payer_type?: string
+  payer_name?: string
+  paid_cents?: number
+  business_cents?: number
+  private_cents?: number
+  service_start?: string | null
+  service_end?: string | null
+  period_basis?: string
+  payment_evidence?: string
+  note?: string
+  question?: string
+  answer?: string
+}
+
+export interface AssistantSuggestion {
+  id: number
+  delegation_id: number
+  report_id: number
+  receipt_id: number
+  line_id: number | null
+  kind: 'line_draft' | 'question'
+  status: 'pending' | 'accepted' | 'rejected' | 'superseded' | 'obsolete' | 'answered'
+  payload: SuggestionPayload
+  base_snapshot: Record<string, any> | null
+  conflict_state: 'none' | 'conflict' | 'obsolete'
+  employee_decision_note: string
+  decided_by_name: string | null
+  decided_at?: string | null
+  created_by: number
+  created_by_name: string
+  created_at: string
+  receipt_no: string
+  issuer: string
+  receipt_total_cents: number | null
+}
+
+export interface Delegation {
+  id: number
+  code: string
+  report_id: number
+  employee_id: number
+  assistant_id: number
+  visible_fields: string[]
+  receipt_scope: number[]
+  expires_at: string
+  status: 'active' | 'revoked' | 'expired' | 'closed'
+  revoke_reason: string
+  revoked_at?: string | null
+  created_at: string
+  assistant?: { id: number; name: string; username: string; role: string; active: number; department?: string }
+  employee?: { id: number; name: string; department?: string }
+  suggestions?: AssistantSuggestion[]
+  pending_count?: number
+  conflict_count?: number
+  // 助理工作台视图附加
+  report?: { id: number; code: string; title: string; status: string }
+  trip?: { code: string; purpose: string; start_date: string; end_date: string; approved_scope: any }
+  receipts?: CroppedReceipt[]
+  lines?: CroppedLine[]
+  pending_suggestions?: number
+  materials_stopped?: boolean
+  visible_receipt_fields?: string[]
+  visible_line_fields?: string[]
+}
+
+export interface LineVerification {
+  id: number
+  report_id: number
+  line_id: number
+  fingerprint: Record<string, any>
+  status: 'verified' | 'reset'
+  verified_by: number
+  verified_by_name: string
+  note: string
+  created_at: string
+  reset_at?: string | null
+}
+
+export interface TruthDeclaration {
+  id: number
+  report_id: number
+  employee_id: number
+  declaration_text: string
+  line_fingerprints: any[]
+  created_at: string
+}
+
+export interface CollaborationEvent {
+  id: number
+  delegation_id: number | null
+  report_id: number
+  actor_id: number | null
+  actor_name: string
+  actor_role: string
+  event_type: string
+  detail: Record<string, any>
+  created_at: string
+}
+
+export interface CollaborationView {
+  report_id: number
+  delegations: Delegation[]
+  suggestions: AssistantSuggestion[]
+  verifications: LineVerification[]
+  declarations: TruthDeclaration[]
+  events: CollaborationEvent[]
 }

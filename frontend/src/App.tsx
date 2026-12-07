@@ -13,6 +13,8 @@ import CashierPage from './pages/CashierPage'
 import AdminPage from './pages/AdminPage'
 import LedgerPage from './pages/LedgerPage'
 import DemoPage from './pages/DemoPage'
+import AssistantPage from './pages/AssistantPage'
+import DelegationPage from './pages/DelegationPage'
 import type { Role } from './types'
 
 interface NavItem {
@@ -24,7 +26,9 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { to: '/', label: '工作台', ico: '🏠', roles: ['employee', 'manager', 'finance', 'cashier', 'admin'] },
+  { to: '/', label: '工作台', ico: '🏠', roles: ['employee', 'manager', 'finance', 'cashier', 'admin', 'assistant'] },
+  { to: '/delegations', label: '受托申报', ico: '🤝', roles: ['employee'], group: '受托协同' },
+  { to: '/assistant', label: '受托工作台', ico: '🧑‍💼', roles: ['assistant'], group: '受托协同' },
   { to: '/trips', label: (r) => (r === 'manager' ? '行程审批' : '行程管理'), ico: '🧭',
     roles: ['employee', 'manager', 'finance', 'cashier', 'admin'], group: '业务流程' },
   { to: '/receipts', label: '票据库', ico: '🧾', roles: ['employee', 'manager', 'finance', 'cashier', 'admin'] },
@@ -34,12 +38,14 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/cashier', label: '出纳收付', ico: '🏦', roles: ['cashier', 'admin'] },
   { to: '/ledger', label: '事实台账', ico: '📊', roles: ['employee', 'manager', 'finance', 'cashier', 'admin'] },
   { to: '/admin', label: '管理后台', ico: '⚙️', roles: ['admin'], group: '系统与演示' },
-  { to: '/demo', label: '演示剧本中心', ico: '🎬', roles: ['employee', 'manager', 'finance', 'cashier', 'admin'] },
+  { to: '/demo', label: '演示剧本中心', ico: '🎬', roles: ['employee', 'manager', 'finance', 'cashier', 'admin', 'assistant'] },
 ]
 
 const TITLES: [string, string][] = [
   ['/reports/', '报销单详情'],
   ['/reports', '报销单'],
+  ['/delegations', '受托申报 · 委托与逐票核实'],
+  ['/assistant', '部门助理受托工作台'],
   ['/trips', '行程申请与审批'],
   ['/receipts', '票据库（结构化样例）'],
   ['/loans', '借款、到账与待还'],
@@ -47,7 +53,7 @@ const TITLES: [string, string][] = [
   ['/cashier', '出纳收付款模拟'],
   ['/ledger', '事实台账与试算平衡'],
   ['/admin', '管理后台 · 组织与演示数据'],
-  ['/demo', '六大场景演示剧本'],
+  ['/demo', '演示剧本中心'],
   ['/', '工作台'],
 ]
 
@@ -105,6 +111,8 @@ function Shell() {
         <main className="content">
           <Routes>
             <Route path="/" element={<DashboardPage />} />
+            <Route path="/delegations" element={<DelegationPage />} />
+            <Route path="/assistant" element={<AssistantPage />} />
             <Route path="/trips" element={<TripsPage />} />
             <Route path="/receipts" element={<ReceiptsPage />} />
             <Route path="/reports" element={<ReportsListPage />} />

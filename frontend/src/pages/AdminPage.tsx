@@ -47,18 +47,20 @@ export default function AdminPage() {
           <OrgChangeForm employees={employees} managers={managers} onDone={() => { usersApi.reload(); changesApi.reload() }} />
         </Card>
         <Card title="演示数据管理">
-          <Notice tone="warn">重置会删除当前所有业务数据并重建标准种子（含六大场景基线与主案例台账），会话令牌也会清空，需要重新登录。</Notice>
+          <Notice tone="warn">重置会删除当前所有业务数据并重建标准种子（含八大场景基线、主案例台账与受托申报草稿），会话令牌也会清空，需要重新登录。</Notice>
           <div className="flex gap-8 mt-12">
             <Btn variant="danger" onClick={() => setResetOpen(true)}>♻️ 一键重置演示数据库</Btn>
             <Link to="/demo"><Btn variant="ghost">打开演示剧本中心</Btn></Link>
           </div>
           <div className="small muted mt-12">
-            标准基线：10 个虚构账号（密码均为 demo1234）、6 张行程、4 张报销单、4 笔借款、8 张付款单、34 条平衡台账分录。
+            标准基线：12 个虚构账号（含 2 名部门助理，密码均为 demo1234）、受托申报草稿案例、6 张行程、4 张已结报销单与平衡台账分录。
           </div>
         </Card>
       </div>
 
-      <Card title={`人员名单（${users.length}）`}>
+      <AssistantDeactivateCard users={users} onDone={usersApi.reload} />
+
+      <Card title={`人员名单（在职 ${users.length}）`}>
         {usersApi.loading ? <Loading /> : (
           <div className="table-wrap">
             <table className="tbl">
@@ -114,6 +116,41 @@ export default function AdminPage() {
         </Modal>
       )}
     </div>
+  )
+}
+
+function AssistantDeactivateCard({ users, onDone }: { users: UserBrief[]; onDone: () => void }) {
+  const toast = useToast()
+  const assistants = users.filter((u) => u.role === 'assistant')
+  const [assistantId, setAssistantId] = useState(assistants[0]?.id ?? 0)
+  const [reason, setReason] = useState('助理离职/调岗，终止全部受托授权')
+  const [busy, setBusy] = useState(false)
+  async function submit() {
+    if (!assistantId) return
+    if (!confirm('停用后该助理立即不能登录、不能再取材料或提交建议；其全部有效授权终止，已有建议受限保留。确认？')) return
+    setBusy(true)
+    try {
+      const r = await api.post<{ revoked_delegations: number }>(`/api/admin/assistants/${assistantId}/deactivate`, { reason })
+      toast.push({ type: 'success', text: `助理已停用，终止授权 ${r.revoked_delegations} 份；已有建议保留待员工处理` })
+      onDone()
+    } catch (e) { toast.push({ type: 'error', text: (e as Error).message }) } finally { setBusy(false) }
+  }
+  return (
+    <Card title="部门助理离职/停用（终止受托，不抹除已看过的内容）">
+      <Notice tone="warn">
+        停用后立即停止该助理的新取材料与新提交；已产生的建议作为受限记录保留，由委托员工明确处理；系统不会恢复旧会话继续代报，也不承诺抹掉对方已经看过的内容。
+      </Notice>
+      <div className="form-row">
+        <Field label="在职部门助理" required>
+          <Select value={assistantId} onChange={(e) => setAssistantId(Number(e.target.value))}>
+            {assistants.length === 0 && <option value={0}>暂无在职助理（可能已停用）</option>}
+            {assistants.map((u) => <option key={u.id} value={u.id}>{u.name}（{u.username} · {u.department}）</option>)}
+          </Select>
+        </Field>
+        <Field label="停用原因"><input className="input" value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+      </div>
+      <Btn variant="danger" disabled={busy || !assistantId} onClick={submit}>{busy ? '处理中…' : '停用助理并终止其授权'}</Btn>
+    </Card>
   )
 }
 

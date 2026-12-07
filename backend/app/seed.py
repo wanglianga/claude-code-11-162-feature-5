@@ -1,4 +1,4 @@
-"""演示种子数据：虚构公司、10 个人员、主案例（500 借款 / A600 第0日 / B200 第3日 /
+"""演示种子数据：虚构公司、12 个人员（含 2 名部门助理）、主案例（500 借款 / A600 第0日 / B200 第3日 /
 酒店 800 认 600 私 200）以及代付、经理更换、争票、回执丢失、事后否认追偿等场景基线。
 
 所有金额均为整数分；历史时间用 timeutil.at 显式指定，保证“第0日/第3日”台账可复算。
@@ -15,9 +15,11 @@ from .policy import SAMPLE_RECEIPTS
 from .security import hash_password
 from .timeutil import at, iso
 
-SEED_VERSION = "hj-travel-demo-v1-20261206"
+SEED_VERSION = "hj-travel-demo-v2-20261207"
 
 ALL_TABLES = [
+    "collaboration_events", "truth_declarations", "line_verifications",
+    "assistant_suggestions", "delegations",
     "ledger_entries", "audit_logs", "payment_orders", "adjustments", "settlements",
     "expense_lines", "reports", "receipts", "loans", "org_changes", "sessions",
     "trips", "users", "app_meta",
@@ -188,10 +190,13 @@ def seed_demo(conn: sqlite3.Connection) -> None:
     he = _insert_user(conn, "he", "何静", "employee", "工程一部 · 资料员", "zhou", pw)
     zheng = _insert_user(conn, "zheng", "郑凯", "employee", "工程二部 · 测量员", "li", pw)
     wu = _insert_user(conn, "wu", "吴迪", "employee", "工程一部 · 安全员", "zhou", pw)
+    # 部门助理：只能在员工逐单授权范围内代整理草稿，不能作真实性声明/批准/领借款/改账户
+    zhao = _insert_user(conn, "zhao", "赵敏", "assistant", "综合管理部 · 部门助理", None, pw)
+    qian = _insert_user(conn, "qian", "钱亚男", "assistant", "工程二部 · 部门助理", None, pw)
 
     audit(conn, actor_id=admin, actor_name="秦观澜", action="seed.init",
           entity_type="system", entity_id=SEED_VERSION,
-          detail={"company": "宏基建工集团有限公司（虚构）", "accounts": 10},
+          detail={"company": "宏基建工集团有限公司（虚构）", "accounts": 12},
           at=at("2026-12-06", "08:00"))
 
     # ================================================================
@@ -503,6 +508,161 @@ def seed_demo(conn: sqlite3.Connection) -> None:
           entity_type="report", entity_id=rb6,
           detail={"code": "RB-2026-1120-TC", "note": "费用/借款/现金均结清，首次关单"},
           at=at("2026-11-24", "15:00"))
+
+    # ================================================================
+    # 案例 C7：受托申报（建议制）—— 林晓委托助理赵敏整理汉中草稿报销单
+    # 票甲 800（含私人迷你吧 80，助理不可见私人拆分/完整卡号）；助理将提出 760 建议，
+    # 员工持新付款凭证改 720，同字段并列冲突由员工裁决；票乙为可并行处理的独立票。
+    # ================================================================
+    t7 = _trip(
+        conn, "TRIP-2026-1205-HZ", lin,
+        "汉中项目现场安全巡检与资料整理", ["陕西省汉中市"], "2026-12-03", "2026-12-05",
+        "approved", at("2026-12-01", "09:10"), zhou, approved_by=zhou,
+        approved_at=at("2026-12-01", "16:00"),
+        scope_note="批准汉中巡检出差 12/03-12/05，住宿据实，交通凭票。",
+        scope={"city": "汉中", "hotel_nights": 2},
+    )
+    r_jia = _receipt(
+        conn, "HOTEL-HZ-FOLIO-701", "汉中滨江商务酒店", "hotel",
+        "住宿结账单（2晚房费+迷你吧私人消费）", 80000, lin, at("2026-12-06", "09:00"),
+        ss="2026-12-03", se="2026-12-05", period="结账单 FOLIO-701 含房费与迷你吧明细",
+        file_name="汉中酒店账单_701.pdf", sha="seed-sha-hotel-hz-701",
+        sample={"folio_no": "FOLIO-701", "items": [
+            {"date": "2026-12-03", "item": "房费", "amount_cents": 36000, "scope_hint": "business"},
+            {"date": "2026-12-04", "item": "房费", "amount_cents": 36000, "scope_hint": "business"},
+            {"date": "2026-12-05", "item": "迷你吧私人消费", "amount_cents": 8000, "scope_hint": "private"}],
+                "total_cents": 80000,
+                "payment_card": "招商银行储蓄卡 6222 0212 3456 7890 123"},
+    )
+    r_yi = _receipt(
+        conn, "TRAIN-HZ-G2208", "中国铁路12306", "train", "西安北↔汉中高铁往返电子客票",
+        26000, lin, at("2026-12-06", "09:05"), ss="2026-12-03", se="2026-12-05",
+        period="电子客票 G2208/G2215 乘车日期与行程一致", file_name="高铁票_汉中往返.pdf",
+        sha="seed-sha-train-hz",
+        sample={"trains": [
+            {"no": "G2208", "date": "2026-12-03", "from": "西安北", "to": "汉中", "amount_cents": 13000},
+            {"no": "G2215", "date": "2026-12-05", "from": "汉中", "to": "西安北", "amount_cents": 13000}],
+                "total_cents": 26000},
+    )
+    rb7 = _report(conn, "RB-2026-1205-HZ", lin, t7, "汉中巡检差旅报销（受托整理草稿）", "draft",
+                  at("2026-12-06", "09:20"))
+    l_jia = _line(
+        conn, rb7, 1, r_jia, "住宿费", "汉中住宿两晚+迷你吧（私人）", "self", "林晓",
+        80000, 72000, 8000, "draft", at("2026-12-06", "09:25"), at("2026-12-06", "09:25"),
+        ss="2026-12-03", se="2026-12-05", basis="结账单：两晚房费各360，迷你吧80为私人",
+    )
+    # 付款依据含完整卡号：服务端下发助理前必须裁剪为尾号
+    conn.execute(
+        "UPDATE expense_lines SET payment_evidence=?, last_edited_by=?, last_edited_by_name=?,"
+        " last_edit_source='self' WHERE id=?",
+        ("微信支付凭证 WX-20261205-701（招商银行卡 6222 0212 3456 7890 123 扣款 800.00 元）",
+         lin, "林晓", l_jia),
+    )
+    visible_fields = [
+        "receipt_no", "issuer", "kind", "title", "total_cents", "service_dates",
+        "period_evidence", "file_name", "sample", "category", "description", "business_cents",
+        "payer_type", "payer_name", "period_basis", "payment_evidence",
+    ]
+    dlg_ts = at("2026-12-06", "09:30")
+    cur = conn.execute(
+        "INSERT INTO delegations (code,report_id,employee_id,assistant_id,visible_fields_json,"
+        "receipt_scope_json,expires_at,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?, 'active',?,?)",
+        ("DLG-2026-1206-001", rb7, lin, zhao, json.dumps(visible_fields, ensure_ascii=False),
+         json.dumps([r_jia, r_yi]), at("2026-12-08", "23:59"), dlg_ts, dlg_ts),
+    )
+    dlg7 = cur.lastrowid
+    audit(conn, actor_id=lin, actor_name="林晓", action="delegation.create",
+          entity_type="delegation", entity_id=dlg7,
+          detail={"code": "DLG-2026-1206-001", "assistant_id": zhao, "receipt_ids": [r_jia, r_yi]},
+          at=dlg_ts)
+
+    def _cevent(etype: str, actor_id: int | None, actor_name: str, actor_role: str,
+                detail: dict, ts: str) -> None:
+        conn.execute(
+            "INSERT INTO collaboration_events (delegation_id,report_id,actor_id,actor_name,"
+            "actor_role,event_type,detail_json,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (dlg7, rb7, actor_id, actor_name, actor_role, etype,
+             json.dumps(detail, ensure_ascii=False), ts),
+        )
+
+    _cevent("delegation.create", lin, "林晓", "employee",
+            {"code": "DLG-2026-1206-001", "assistant": "赵敏", "receipt_ids": [r_jia, r_yi],
+             "scope_note": "仅限草稿分类、公务范围关联与缺材料提问；不含真实性声明/批准/借款/账户"},
+            dlg_ts)
+    # 助理赵敏核票后提出 760 建议（携带建议所依据的员工稿原值快照：800/720/80）
+    base_jia = {
+        "category": "住宿费", "description": "汉中住宿两晚+迷你吧（私人）",
+        "payer_type": "self", "payer_name": "林晓", "paid_cents": 80000,
+        "business_cents": 72000, "private_cents": 8000,
+        "service_start": "2026-12-03", "service_end": "2026-12-05",
+        "period_basis": "结账单：两晚房费各360，迷你吧80为私人",
+        "payment_evidence": "微信支付凭证 WX-20261205-701（招商银行卡 6222 0212 3456 7890 123 扣款 800.00 元）",
+    }
+    payload_760 = {
+        "category": "住宿费",
+        "description": "汉中住宿两晚（酒店复核房费每晚380，剔除迷你吧私人消费）",
+        "payer_type": "self", "payer_name": "", "paid_cents": 76000, "business_cents": 76000,
+        "private_cents": 0, "service_start": "2026-12-03", "service_end": "2026-12-05",
+        "period_basis": "酒店复核：两晚房费 380×2=760；迷你吧为私人消费不计入公务",
+        "payment_evidence": "结账单房费小计 760.00 元",
+        "note": "核票发现房费应为每晚380，原行800含迷你吧私人80，建议公务760",
+    }
+    sugg_ts = at("2026-12-06", "09:40")
+    conn.execute(
+        "INSERT INTO assistant_suggestions (delegation_id,report_id,receipt_id,line_id,kind,status,"
+        "payload_json,base_snapshot_json,conflict_state,created_by,created_by_name,created_at,updated_at)"
+        " VALUES (?,?,?,?, 'line_draft','pending',?,?, 'none',?,?,?,?)",
+        (dlg7, rb7, r_jia, l_jia, json.dumps(payload_760, ensure_ascii=False),
+         json.dumps(base_jia, ensure_ascii=False), zhao, "赵敏", sugg_ts, sugg_ts),
+    )
+    _cevent("suggestion.create", zhao, "赵敏", "assistant",
+            {"receipt_no": "HOTEL-HZ-FOLIO-701", "suggestion_paid_cents": 76000,
+             "base_paid_cents": 80000, "note": "建议制：助理只提交建议，不直接改员工稿"},
+            sugg_ts)
+    # 助理就缺材料提出问题（问题往返）
+    q_ts = at("2026-12-06", "09:45")
+    conn.execute(
+        "INSERT INTO assistant_suggestions (delegation_id,report_id,receipt_id,line_id,kind,status,"
+        "payload_json,base_snapshot_json,conflict_state,created_by,created_by_name,created_at,updated_at)"
+        " VALUES (?,?,?,?, 'question','pending',?,?, 'none',?,?,?,?)",
+        (dlg7, rb7, r_jia, l_jia,
+         json.dumps({"question": "票甲整笔扣款 800 元，其中迷你吧 80 元是否另有私人付款记录？请补充付款依据说明。"},
+                    ensure_ascii=False),
+         json.dumps(base_jia, ensure_ascii=False), zhao, "赵敏", q_ts, q_ts),
+    )
+    _cevent("question.ask", zhao, "赵敏", "assistant",
+            {"receipt_no": "HOTEL-HZ-FOLIO-701",
+             "question": "票甲整笔扣款 800 元，其中迷你吧 80 元是否另有私人付款记录？"}, q_ts)
+
+    # ================================================================
+    # 案例 C8：同一助理赵敏同时受托于孙鹏 —— 资料与搜索按本单授权范围隔开
+    # ================================================================
+    t8 = _trip(
+        conn, "TRIP-2026-1204-YL", sun, "榆林光伏测点复核", ["陕西省榆林市"],
+        "2026-12-04", "2026-12-05", "approved", at("2026-12-01", "10:00"), li,
+        approved_by=li, approved_at=at("2026-12-01", "17:00"),
+        scope_note="批准榆林复核 12/04-12/05，住宿据实。", scope={"city": "榆林"},
+    )
+    r_sun = _receipt(
+        conn, "HOTEL-YL-220", "榆林精华酒店", "hotel", "榆林住宿账单（1晚）",
+        40000, sun, at("2026-12-06", "10:00"), ss="2026-12-04", se="2026-12-05",
+        period="账单载明一晚房费", file_name="榆林酒店_220.jpg", sha="seed-sha-hotel-yl-220",
+        sample={"total_cents": 40000},
+    )
+    rb8 = _report(conn, "RB-2026-1204-YL", sun, t8, "榆林复核差旅报销（受托草稿）", "draft",
+                  at("2026-12-06", "10:10"))
+    dlg8_ts = at("2026-12-06", "10:15")
+    cur8 = conn.execute(
+        "INSERT INTO delegations (code,report_id,employee_id,assistant_id,visible_fields_json,"
+        "receipt_scope_json,expires_at,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?, 'active',?,?)",
+        ("DLG-2026-1206-002", rb8, sun, zhao, json.dumps(visible_fields, ensure_ascii=False),
+         json.dumps([r_sun]), at("2026-12-09", "23:59"), dlg8_ts, dlg8_ts),
+    )
+    dlg8 = cur8.lastrowid
+    audit(conn, actor_id=sun, actor_name="孙鹏", action="delegation.create",
+          entity_type="delegation", entity_id=dlg8,
+          detail={"code": "DLG-2026-1206-002", "assistant_id": zhao, "receipt_ids": [r_sun]},
+          at=dlg8_ts)
 
     conn.execute("INSERT INTO app_meta (key,value) VALUES ('seed_version',?)", (SEED_VERSION,))
     conn.commit()
